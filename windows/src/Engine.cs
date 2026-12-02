@@ -1,0 +1,1085 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace DeathRecapPoster
+{
+    /// <summary>Runs Discord requests one after another on a background thread.</summary>
+    internal sealed class PostWorker : IDisposable
+    {
+        readonly BlockingCollection<Action> jobs = new BlockingCollection<Action>();
+        readonly Thread thread;
+
+        public PostWorker()
+        {
+            thread = new Thread(Run);
+            thread.IsBackground = true;
+            thread.Name = "poster";
+        }
+
+        public void Start()
+        {
+            thread.Start();
+        }
+
+        public void Submit(Action job)
+        {
+            try
+            {
+                jobs.Add(job);
+            }
+            catch (InvalidOperationException)
+            {
+                // shutting down
+            }
+        }
+
+        void Run()
+        {
+            foreach (Action job in jobs.GetConsumingEnumerable())
+            {
+                try
+                {
+                    job();
+                }
+                catch (Exception e)
+                {
+                    AppLog.Write("Posting failed: " + e);
+                }
+            }
+        }
+
+        /// <summary>Lets queued posts finish (for a few seconds at most), then stops.</summary>
+        public void Dispose()
+        {
+            jobs.CompleteAdding();
+            if (thread.IsAlive) thread.Join(8000);
+        }
+    }
+
+    /// <summary>
+    /// Follows the game log and posts deaths. Lives on the UI thread: the log is polled with a
+    /// UI timer and the mouse hook calls back on the UI thread. Only Discord requests run on
+    /// the posting thread.
+    /// </summary>
+    internal sealed class Engine : IDisposable
+    {
+        public const int MaxListed = 200;
+        public const int PrimeBytes = 4000000;
+        public const long HistoryBytes = 256L * 1024 * 1024;  // read once per log, to learn who's who
+        public const int EarlierShown = 10;
+
+        public event Action<Death> DeathAdded;
+        public event Action<Death> DeathChanged;
+        public event Action StatusChanged;
+        public event Action SettingsChanged;
+        public event Action<string, bool> Notify;
+
+        readonly Control ui;
+        readonly PostWorker worker = new PostWorker();
+        readonly MouseHook hook;
+        readonly System.Windows.Forms.Timer pollTimer = new System.Windows.Forms.Timer();
+        readonly System.Windows.Forms.Timer captureTimer = new System.Windows.Forms.Timer();
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        Settings settings;
+        GameState state = new GameState();
+        LogTailer tailer;
+        string openPath;
+        volatile DiscordClient discord;
+        Death armed;
+        // Your last death in the current area (null after an area change): while it's set,
+        // a new name that dies is someone else, since you haven't left your death screen or revived.
+        Death lastOwnDeath;
+        readonly List<string> diedHere = new List<string>();  // names that died since the last loading screen
+        Death pending;
+        bool priming;
+        int primeGeneration;
+        long lastDetectMs = -1000000;
+        bool started;
+        bool disposed;
+        bool paused;
+        bool calibrating;
+
+        public readonly List<Death> Deaths = new List<Death>();
+        public int SessionDeaths;
+        int sessionId;  // changes when SessionDeaths starts over
+        public string LastError;
+        /// <summary>Clicks elsewhere in the game this soon after a death don't stop the watching (death animation).</summary>
+        public int ClickElsewhereGraceMs = 2000;
+
+        // Replaceable in tests.
+        public Func<IntPtr> FindGameWindow;
+        public Func<IntPtr, bool> IsForeground = GameWindow.IsForeground;
+        public Func<IntPtr, Rectangle> ClientRect = GameWindow.ClientRect;
+        public Func<Rectangle, int, Bitmap> CaptureScreen = ScreenCapture.Capture;
+        public Func<string> DetectLog;
+
+        public Engine(Settings settings, Control ui)
+        {
+            this.settings = settings;
+            this.ui = ui;
+            hook = new MouseHook(ui, OnClick);
+            FindGameWindow = () => GameWindow.Find(this.settings);
+            DetectLog = () => LogLocator.Detect(this.settings);
+            pollTimer.Tick += delegate { PollNow(); };
+            captureTimer.Tick += delegate { CaptureNow(); };
+        }
+
+        // --- state for the UI --------------------------------------------------------
+
+        public Settings Settings
+        {
+            get { return settings; }
+        }
+
+        public string LogPath
+        {
+            get { return tailer != null ? tailer.Path : null; }
+        }
+
+        public bool Priming
+        {
+            get { return priming; }
+        }
+
+        public Death Armed
+        {
+            get { return armed; }
+        }
+
+        public bool HookInstalled
+        {
+            get { return hook.Installed; }
+        }
+
+        public bool HasWebhook
+        {
+            get { return discord != null; }
+        }
+
+        public bool Paused
+        {
+            get { return paused; }
+            set
+            {
+                paused = value;
+                if (value) Disarm("paused");
+                RaiseStatus();
+            }
+        }
+
+        /// <summary>While the button is being set up, clicks on it must not take screenshots.</summary>
+        public bool Calibrating
+        {
+            get { return calibrating; }
+            set
+            {
+                calibrating = value;
+                if (value) Disarm("setting up the button");
+                RaiseStatus();
+            }
+        }
+
+        public bool CaptureReady
+        {
+            get { return settings.CaptureOnRecapClick && Frac.Valid(settings.ButtonRect) && !paused && !calibrating; }
+        }
+
+        public string Headline
+        {
+            get
+            {
+                if (priming) return "Reading the game log...";
+                if (tailer == null) return "Game log not found";
+                if (paused) return "Paused: deaths aren't posted";
+                if (discord == null) return "No Discord webhook set";
+                if (calibrating) return "Setting up the Death Recap button";
+                if (armed != null) return "Waiting for your Death Recap click";
+                return "Watching for deaths";
+            }
+        }
+
+        public bool Healthy
+        {
+            get { return !priming && tailer != null && !paused && discord != null && LastError == null; }
+        }
+
+        // One screenshot per death, as the window promises. max_screenshots_per_death is kept in
+        // config.json only for the Python version.
+        const int MaxShots = 1;
+
+        static bool SameName(string a, string b)
+        {
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // --- lifecycle ---------------------------------------------------------------
+
+        public void Start()
+        {
+            if (started) return;
+            started = true;
+            worker.Start();
+            discord = MakeClient(settings);
+            pollTimer.Interval = Math.Max(50, settings.PollIntervalMs);
+            OpenLog();
+            pollTimer.Start();
+            RaiseStatus();
+        }
+
+        static DiscordClient MakeClient(Settings s)
+        {
+            return DiscordClient.LooksLikeWebhook(s.WebhookUrl) ? new DiscordClient(s.WebhookUrl, s.Username) : null;
+        }
+
+        static bool SamePath(string a, string b)
+        {
+            return string.Equals((a ?? "").Trim(), (b ?? "").Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Call after the settings were edited and saved.</summary>
+        public void ApplySettings(Settings s)
+        {
+            settings = s;
+            discord = MakeClient(s);
+            LastError = null;
+            pollTimer.Interval = Math.Max(50, s.PollIntervalMs);
+            if (armed != null && !CaptureReady) Disarm("screenshots are off");
+            else if (armed != null && !settings.IsMine(armed.Character)) Disarm(armed.Character + " isn't one of your characters any more");
+            if (started && !SamePath(openPath, s.LogPath)) OpenLog();
+            RaiseStatus();
+        }
+
+        void OpenLog()
+        {
+            Disarm("reading the game log again");
+            ForgetArea();
+            primeGeneration++;
+            tailer = null;
+            priming = false;
+            string path = settings.LogPath;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                lastDetectMs = clock.ElapsedMilliseconds;
+                string found = DetectLog();
+                if (found == null)
+                {
+                    openPath = path;
+                    RaiseStatus();
+                    return;
+                }
+                if (!SamePath(found, path))
+                {
+                    settings.LogPath = found;
+                    RaiseSettingsChanged();
+                }
+                path = found;
+            }
+            openPath = path;
+            priming = true;
+            RaiseStatus();
+            int generation = primeGeneration;
+            // The first time a log is read, far back, to learn your characters and other players.
+            bool history = !SamePath(settings.HistoryRead, path);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                PrimeResult result = Prime(path, history);
+                OnUi(() => FinishPriming(generation, path, history, result));
+            });
+        }
+
+        sealed class PrimeResult
+        {
+            public GameState State = new GameState();
+            public long End;
+            public readonly List<Death> Deaths = new List<Death>();
+            public List<SeenCharacter> Seen = new List<SeenCharacter>();
+            public bool HistoryRead;
+            public int SessionStart;
+            public Exception Error;
+        }
+
+        /// <summary>
+        /// Reads the end of the log to learn the current area and levels, and who's who. Runs on
+        /// a pool thread.
+        /// </summary>
+        static PrimeResult Prime(string path, bool history)
+        {
+            var result = new PrimeResult();
+            try
+            {
+                foreach (string line in LogFiles.ReadTail(path, PrimeBytes, out result.End))
+                {
+                    object ev = result.State.Feed(line);
+                    if (ev == null) continue;
+                    if (ev is GameStarted)
+                    {
+                        result.SessionStart = result.Deaths.Count;
+                        continue;
+                    }
+                    var d = ev as Death;
+                    if (d != null) result.Deaths.Add(d);
+                }
+            }
+            catch (Exception e)
+            {
+                result.Error = e;
+                return result;
+            }
+            // Who's who. If this fails the log is still followed; the history is read next time.
+            try
+            {
+                result.Seen = CharacterScanner.Scan(path, history ? HistoryBytes : PrimeBytes);
+                result.HistoryRead = history;
+            }
+            catch (Exception e)
+            {
+                AppLog.Write("Couldn't read the game log's history: " + e.Message);
+            }
+            return result;
+        }
+
+        void FinishPriming(int generation, string path, bool history, PrimeResult result)
+        {
+            if (disposed || generation != primeGeneration) return;
+            priming = false;
+            if (result.Error != null)
+            {
+                LastError = "Couldn't read the game log: " + result.Error.Message;
+                AppLog.Write(LastError);
+                lastDetectMs = clock.ElapsedMilliseconds;
+                RaiseStatus();
+                return;
+            }
+            state = result.State;
+            bool changed = settings.Learn(result.Seen);
+            if (result.HistoryRead)
+            {
+                settings.HistoryRead = path;
+                changed = true;
+                AppLog.Write("Read the game log's history: " + settings.Characters.Count + " of your characters known so far, " + settings.OtherPlayers.Count + " other players.");
+            }
+            if (changed) RaiseSettingsChanged();
+            ForgetOthers();
+            // "Deaths this session" counts from the game's start, also when the app starts later.
+            SessionDeaths = 0;
+            sessionId++;
+            for (int i = result.SessionStart; i < result.Deaths.Count; i++)
+            {
+                if (!settings.IsOther(result.Deaths[i].Character)) SessionDeaths++;
+            }
+            // Deaths already listed (the log was opened again) aren't listed twice.
+            var known = new List<Death>(Deaths);
+            for (int i = Math.Max(0, result.Deaths.Count - EarlierShown); i < result.Deaths.Count; i++)
+            {
+                Death d = result.Deaths[i];
+                if (Listed(known, d)) continue;
+                d.Earlier = true;
+                d.Owner = Classify(d.Character);
+                d.Status = "Before the app started";
+                AddDeath(d);
+            }
+            tailer = new LogTailer(path);
+            tailer.StartAt(result.End);
+            AppLog.Write("Following " + path + ".");
+            RaiseStatus();
+        }
+
+        static bool Listed(List<Death> known, Death d)
+        {
+            foreach (Death x in known)
+            {
+                if (x.When == d.When && SameName(x.Character, d.Character)) return true;
+            }
+            return false;
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            pollTimer.Stop();
+            pollTimer.Dispose();
+            captureTimer.Stop();
+            captureTimer.Dispose();
+            hook.Dispose();
+            worker.Dispose();
+        }
+
+        // --- the loop ----------------------------------------------------------------
+
+        public void PollNow()
+        {
+            if (disposed || !started) return;
+            if (armed != null && clock.ElapsedMilliseconds - armed.ArmedAtMs > settings.ArmTimeoutS * 1000L)
+            {
+                Disarm("no Death Recap click in time");
+            }
+            if (tailer == null)
+            {
+                if (!priming && clock.ElapsedMilliseconds - lastDetectMs > 10000)
+                {
+                    lastDetectMs = clock.ElapsedMilliseconds;
+                    string found = DetectLog();
+                    if (found != null)
+                    {
+                        if (!SamePath(found, settings.LogPath))
+                        {
+                            settings.LogPath = found;
+                            RaiseSettingsChanged();
+                        }
+                        OpenLog();
+                    }
+                }
+                return;
+            }
+            foreach (string line in tailer.Poll())
+            {
+                Handle(state.Feed(line));
+            }
+        }
+
+        void Handle(object ev)
+        {
+            if (ev == null) return;
+            if (ev is GameStarted)
+            {
+                SessionDeaths = 0;
+                sessionId++;
+                ForgetArea();
+                if (armed != null) Disarm("the game started again");
+                RaiseStatus();
+                return;
+            }
+            if (ev is AreaChange)
+            {
+                ForgetArea();
+                if (armed != null) Disarm("left the death screen");
+                return;
+            }
+            var seen = ev as PlayerSeen;
+            if (seen != null)
+            {
+                if (settings.MarkOtherPlayer(seen.Name)) RaiseSettingsChanged();
+                // A name added automatically that joins your area was someone else all along.
+                ForgetOthers();
+                return;
+            }
+            var reward = ev as Reward;
+            if (reward != null)
+            {
+                bool changed = settings.ConfirmMine(reward.Name);
+                if (changed) AppLog.Write(reward.Name + " got a quest reward, so it's one of your characters.");
+                // You're playing it, so the other names that died in this area aren't you.
+                if (settings.IsSure(reward.Name)) changed |= OthersDiedHere(reward.Name);
+                if (changed) RaiseSettingsChanged();
+                ForgetOthers();
+                return;
+            }
+            var d = ev as Death;
+            if (d != null) OnDeath(d);
+        }
+
+        void ForgetArea()
+        {
+            lastOwnDeath = null;
+            diedHere.Clear();
+        }
+
+        /// <summary>
+        /// Deaths that turned out to be someone else's: stops watching for them or counting on
+        /// them, and takes back their posts.
+        /// </summary>
+        void ForgetOthers()
+        {
+            if (armed != null && !settings.IsMine(armed.Character)) Disarm(armed.Character + " is another player");
+            if (lastOwnDeath != null && !settings.IsMine(lastOwnDeath.Character)) lastOwnDeath = null;
+            foreach (Death d in Deaths)
+            {
+                if (d.Owner == DeathOwner.Mine && !d.Earlier && settings.IsOther(d.Character)) Retract(d);
+            }
+        }
+
+        /// <summary>
+        /// A posted death was someone else's (a party member): its Discord messages are deleted,
+        /// after any post of it still queued (the posting thread runs jobs in order).
+        /// </summary>
+        void Retract(Death d)
+        {
+            d.Owner = DeathOwner.OtherPlayer;
+            d.Retracted = true;
+            d.Failed = false;
+            if (d.Number > 0 && d.Session == sessionId && SessionDeaths > 0)
+            {
+                SessionDeaths--;
+                RaiseStatus();
+            }
+            bool posted = d.MessageId != null || d.PostPending || d.RecapMessageId != null;
+            d.Status = posted ? "Removing from Discord: another player" : "Other player, not posted";
+            RaiseDeathChanged(d);
+            worker.Submit(() => DeletePost(d));
+        }
+
+        /// <summary>Tries again to delete the messages of a death taken back.</summary>
+        public void RetryDelete(Death d)
+        {
+            if (!d.Retracted || !d.Failed || (d.MessageId == null && d.RecapMessageId == null)) return;
+            d.Failed = false;
+            d.Status = "Removing from Discord: another player";
+            RaiseDeathChanged(d);
+            worker.Submit(() => DeletePost(d));
+        }
+
+        /// <summary>Deletes one message. Returns null when it's gone (404: deleted already), else the error.</summary>
+        static string TryDelete(DiscordClient client, string id)
+        {
+            try
+            {
+                client.Delete(id);
+                return null;
+            }
+            catch (DiscordException e)
+            {
+                return e.Message.StartsWith("HTTP 404", StringComparison.Ordinal) ? null : e.Message;
+            }
+        }
+
+        void DeletePost(Death d)
+        {
+            if (!d.Retracted) return;  // you said it's yours before it was deleted
+            bool removed = false;
+            string error = null;
+            string id = d.MessageId;
+            DiscordClient by = d.PostedBy ?? discord;
+            if (id != null && by != null)
+            {
+                error = TryDelete(by, id);
+                if (error == null)
+                {
+                    d.MessageId = null;
+                    removed = true;
+                }
+            }
+            string recap = d.RecapMessageId;
+            DiscordClient recapBy = d.RecapBy ?? discord;
+            if (recap != null && recapBy != null)
+            {
+                string e = TryDelete(recapBy, recap);
+                if (e == null)
+                {
+                    d.RecapMessageId = null;
+                    removed = true;
+                }
+                else if (error == null) error = e;
+            }
+            if (removed) AppLog.Write("Removed " + d.Character + "'s death from Discord: another player.");
+            if (error != null) AppLog.Write("Couldn't remove " + d.Character + "'s death from Discord: " + error);
+            OnUi(() =>
+            {
+                if (!d.Retracted)
+                {
+                    // You said it's yours while it was being deleted: post it again.
+                    if (removed && d.MessageId == null && !d.PostPending) SubmitPost(d);
+                    RaiseDeathChanged(d);
+                    return;
+                }
+                if (error != null)
+                {
+                    d.Status = "Other player, but its post couldn't be removed: " + error;
+                    d.Failed = true;
+                    RaiseNotify("Couldn't remove " + d.Character + "'s death from Discord: " + error, true);
+                }
+                else if (removed) d.Status = "Removed from Discord: another player";
+                else if (d.Status.StartsWith("Removing", StringComparison.Ordinal)) d.Status = "Other player, not posted";
+                RaiseDeathChanged(d);
+            });
+        }
+
+        /// <summary>
+        /// You can't switch characters without a loading screen, so names that die in one area
+        /// are different players. When sure is surely yours, the other names that died in this
+        /// area (guessed, held back or new) are someone else's. Returns true if any was moved.
+        /// </summary>
+        bool OthersDiedHere(string sure)
+        {
+            bool changed = false;
+            foreach (string n in diedHere)
+            {
+                if (SameName(n, sure) || settings.IsSure(n)) continue;
+                if (settings.MarkOtherPlayer(n))
+                {
+                    changed = true;
+                    AppLog.Write(n + " died in the same area as " + sure + ", so it's another player.");
+                }
+            }
+            return changed;
+        }
+
+        /// <summary>A name other than this one, surely yours, that died in this area; or null.</summary>
+        string SureDiedHere(string name)
+        {
+            foreach (string n in diedHere)
+            {
+                if (!SameName(n, name) && settings.IsSure(n)) return n;
+            }
+            return null;
+        }
+
+        DeathOwner Classify(string name)
+        {
+            return settings.IsOther(name) ? DeathOwner.OtherPlayer : DeathOwner.Mine;
+        }
+
+        void OnDeath(Death d)
+        {
+            string name = d.Character;
+            bool changed = false;
+            string sure;
+            if (settings.IsSure(name))
+            {
+                changed |= OthersDiedHere(name);
+            }
+            else if (!settings.IsOther(name) && (sure = SureDiedHere(name)) != null)
+            {
+                // One of your characters died in this area, so this is someone else: a party member,
+                // maybe one who was here before you, or is in another area.
+                changed |= settings.MarkOtherPlayer(name);
+                AppLog.Write(name + " died in the same area as " + sure + ", so it's another player.");
+            }
+            DeathOwner owner = Classify(name);
+            bool justAdded = false;
+            string after = null;
+            if (owner == DeathOwner.Mine && !settings.IsMine(name))
+            {
+                // A name not seen before: a new character of yours, unless one of your characters
+                // just died in this area (then it's probably a party member).
+                Death mine = lastOwnDeath;
+                if (mine != null && !SameName(mine.Character, name))
+                {
+                    owner = DeathOwner.Unsure;
+                    after = mine.Character;
+                    AppLog.Write(name + " died after " + mine.Character + " in the same area, so it isn't added as yours.");
+                }
+                else
+                {
+                    settings.AddCharacter(name, true);
+                    changed = true;
+                    justAdded = true;
+                    AppLog.Write("New character " + name + ": its deaths are posted from now on.");
+                    RaiseNotify("New character " + name + ": its deaths are posted from now on.", false);
+                }
+            }
+            if (!diedHere.Exists(n => SameName(n, name))) diedHere.Add(name);
+            if (changed) RaiseSettingsChanged();
+            ForgetOthers();
+            d.Owner = owner;
+            if (owner == DeathOwner.OtherPlayer)
+            {
+                d.Status = "Other player, not posted";
+                AddDeath(d);
+                return;
+            }
+            if (owner == DeathOwner.Unsure)
+            {
+                d.Status = "Not posted: died right after " + after + " in the same area, so probably another player";
+                AddDeath(d);
+                return;
+            }
+            d.JustAdded = justAdded;
+            if (!justAdded) lastOwnDeath = d;
+            CountDeath(d);
+            AppLog.Write(d.Character + " died in " + GameState.Where(d) + " (death " + d.Number + " this session).");
+            SubmitPost(d);
+            AddDeath(d);
+            if (CaptureReady && ShouldWatch(d)) Arm(d);
+            RaiseStatus();
+        }
+
+        void CountDeath(Death d)
+        {
+            SessionDeaths++;
+            d.Number = SessionDeaths;
+            d.Session = sessionId;
+        }
+
+        void SubmitPost(Death d)
+        {
+            DiscordClient client = discord;
+            if (paused)
+            {
+                d.Status = "Not posted (paused)";
+            }
+            else if (!settings.PostTextOnDeath)
+            {
+                d.Status = "Text posts are off";
+            }
+            else if (client == null)
+            {
+                d.Status = "Not posted: no Discord webhook";
+                d.Failed = true;
+            }
+            else
+            {
+                d.Status = "Posting...";
+                d.PostPending = true;
+                d.PostedBy = client;
+                worker.Submit(() => PostDeath(client, d));
+            }
+        }
+
+        /// <summary>
+        /// Whether d's Death Recap click should be watched for, replacing the death watched now.
+        /// Another character's death doesn't replace yours, unless the watched one was only added
+        /// automatically (it could be a party member) and d is surely yours.
+        /// </summary>
+        bool ShouldWatch(Death d)
+        {
+            if (armed == null || SameName(armed.Character, d.Character) || !settings.IsMine(armed.Character)) return true;
+            if (!settings.IsAutoAdded(armed.Character)) return false;
+            // The watched death is only a guess. A name known from before also takes over from one
+            // seen for the first time in this area, which is more likely the party member.
+            return !settings.IsAutoAdded(d.Character) || (armed.JustAdded && !d.JustAdded);
+        }
+
+        void AddDeath(Death d)
+        {
+            Deaths.Add(d);
+            if (Deaths.Count > MaxListed) Deaths.RemoveRange(0, Deaths.Count - MaxListed);
+            var h = DeathAdded;
+            if (h != null) h(d);
+        }
+
+        /// <summary>Tries a failed text post again.</summary>
+        public void Retry(Death d)
+        {
+            DiscordClient client = discord;
+            if (d.Owner != DeathOwner.Mine || d.Earlier || client == null || d.MessageId != null || d.PostPending) return;
+            d.Status = "Posting...";
+            d.Failed = false;
+            d.PostPending = true;
+            d.PostedBy = client;
+            RaiseDeathChanged(d);
+            worker.Submit(() => PostDeath(client, d));
+        }
+
+        /// <summary>
+        /// You say the character is yours (from the deaths list). heldBack, a death of it that
+        /// wasn't posted, is posted now.
+        /// </summary>
+        public void MakeMine(string name, Death heldBack)
+        {
+            bool changed = settings.SetMine(name);
+            if (diedHere.Exists(n => SameName(n, name))) changed |= OthersDiedHere(name);
+            if (changed) RaiseSettingsChanged();
+            ForgetOthers();
+            // Its deaths taken back as someone else's come back: kept if not deleted yet, else posted again.
+            foreach (Death d in new List<Death>(Deaths))
+            {
+                if (d.Retracted && !d.Earlier && SameName(d.Character, name)) Restore(d);
+            }
+            if (heldBack != null && !heldBack.Retracted && heldBack.Owner != DeathOwner.Mine && !heldBack.Earlier && SameName(heldBack.Character, name))
+            {
+                heldBack.Owner = DeathOwner.Mine;
+                heldBack.Failed = false;
+                CountDeath(heldBack);
+                SubmitPost(heldBack);
+                RaiseDeathChanged(heldBack);
+            }
+            RaiseStatus();
+        }
+
+        void Restore(Death d)
+        {
+            d.Owner = DeathOwner.Mine;
+            d.Retracted = false;
+            d.Failed = false;
+            if (d.Number > 0 && d.Session == sessionId) SessionDeaths++;
+            if (d.MessageId != null || d.RecapMessageId != null) d.Status = "Posted";
+            else if (d.PostPending) d.Status = "Posting...";
+            else SubmitPost(d);
+            RaiseDeathChanged(d);
+        }
+
+        /// <summary>You say the character isn't yours (from the deaths list).</summary>
+        public void MakeOther(string name)
+        {
+            if (settings.SetOther(name)) RaiseSettingsChanged();
+            ForgetOthers();
+        }
+
+        // --- Death Recap click and capture ------------------------------------------
+
+        void Arm(Death d)
+        {
+            if (armed != null) Disarm("new death");
+            if (!hook.Install())
+            {
+                LastError = "Couldn't watch for the Death Recap click.";
+                RaiseStatus();
+                return;
+            }
+            d.ArmedAtMs = clock.ElapsedMilliseconds;
+            armed = d;
+            RaiseStatus();
+        }
+
+        public void Disarm(string why)
+        {
+            bool was = armed != null || pending != null || hook.Installed;
+            armed = null;
+            pending = null;
+            captureTimer.Stop();
+            hook.Uninstall();
+            if (!was) return;
+            AppLog.Write("Stopped watching for the Death Recap click (" + why + ").");
+            RaiseStatus();
+        }
+
+        /// <summary>A click as if the window in front now was also in front at the press (for tests).</summary>
+        public void OnClick(int x, int y, bool injected)
+        {
+            IntPtr game = FindGameWindow();
+            OnClick(x, y, injected, game != IntPtr.Zero && IsForeground(game) ? game : IntPtr.Zero);
+        }
+
+        /// <summary>
+        /// A left click somewhere on screen while armed, reported at the release.
+        /// foregroundAtPress is the window that was in front when the button went down.
+        /// </summary>
+        public void OnClick(int x, int y, bool injected, IntPtr foregroundAtPress)
+        {
+            Death d = armed;
+            if (d == null || pending != null || d.Shots >= MaxShots) return;
+            if (injected)
+            {
+                AppLog.Write("Ignored a software-generated click.");
+                return;
+            }
+            IntPtr hwnd = FindGameWindow();
+            if (hwnd == IntPtr.Zero || !IsForeground(hwnd)) return;
+            Rectangle area = ClientRect(hwnd);
+            if (!Frac.Contains(settings.ButtonRect, area, x, y))
+            {
+                // A click elsewhere in the game (Resurrect, for example) means you've moved on. Not
+                // counted: the click that brings the game to the front, and clicks during the death
+                // animation, before the death screen can be there.
+                bool inGame = area.Contains(x, y) && foregroundAtPress == hwnd;
+                if (inGame && clock.ElapsedMilliseconds - d.ArmedAtMs >= ClickElsewhereGraceMs) Disarm("clicked elsewhere in the game");
+                return;
+            }
+            pending = d;
+            captureTimer.Interval = Math.Max(1, settings.CaptureDelayMs);
+            captureTimer.Start();
+        }
+
+        public void CaptureNow()
+        {
+            captureTimer.Stop();
+            Death d = pending;
+            pending = null;
+            if (d == null || disposed) return;
+            IntPtr hwnd = FindGameWindow();
+            if (hwnd == IntPtr.Zero || !IsForeground(hwnd))
+            {
+                AppLog.Write("Skipped the screenshot: the game wasn't the active window any more.");
+                return;
+            }
+            Rectangle gameArea = ClientRect(hwnd);
+            Rectangle region = Frac.Valid(settings.CaptureRect) ? Frac.ToScreen(settings.CaptureRect, gameArea) : gameArea;
+            Bitmap bmp;
+            try
+            {
+                bmp = CaptureScreen(region, settings.MaxImageWidth);
+            }
+            catch (Exception e)
+            {
+                LastError = "Screenshot failed: " + e.Message;
+                AppLog.Write(LastError);
+                RaiseStatus();
+                return;
+            }
+            d.Shots++;
+            AppLog.Write("Screenshot taken (" + bmp.Width + "x" + bmp.Height + ").");
+            DiscordClient client = discord;
+            string saveDir = settings.SaveDir;
+            d.Status = "Adding the Death Recap...";
+            RaiseDeathChanged(d);
+            worker.Submit(() => PostScreenshot(client, d, bmp, saveDir));
+            if (d == armed && d.Shots >= MaxShots) Disarm("screenshot taken");
+        }
+
+        // --- posting (on the posting thread) -----------------------------------------
+
+        void PostDeath(DiscordClient client, Death d)
+        {
+            if (d.Retracted)
+            {
+                d.PostPending = false;  // found to be someone else's before it was sent
+                return;
+            }
+            try
+            {
+                d.MessageId = client.Send(Embeds.DeathMessage(d), null);
+                d.PostPending = false;
+                AppLog.Write("Posted " + d.Character + "'s death.");
+                OnUi(() =>
+                {
+                    if (d.Status == "Posting...") d.Status = "Posted";
+                    d.Failed = false;
+                    LastError = null;
+                    RaiseDeathChanged(d);
+                    RaiseStatus();
+                });
+            }
+            catch (Exception e)
+            {
+                d.PostPending = false;
+                string msg = e.Message;
+                AppLog.Write("Couldn't post " + d.Character + "'s death: " + msg);
+                OnUi(() =>
+                {
+                    d.Status = "Failed: " + msg;
+                    d.Failed = true;
+                    LastError = msg;
+                    RaiseDeathChanged(d);
+                    RaiseStatus();
+                    RaiseNotify("Couldn't post " + d.Character + "'s death to Discord: " + msg, true);
+                });
+            }
+        }
+
+        void PostScreenshot(DiscordClient client, Death d, Bitmap bmp, string saveDir)
+        {
+            if (d.Retracted)
+            {
+                bmp.Dispose();
+                return;
+            }
+            byte[] png;
+            try
+            {
+                png = ScreenCapture.Png(bmp);
+            }
+            finally
+            {
+                bmp.Dispose();
+            }
+            SaveLocal(d, png, saveDir);
+            if (client == null)
+            {
+                OnUi(() =>
+                {
+                    d.Status = "Death Recap not posted: no Discord webhook";
+                    RaiseDeathChanged(d);
+                });
+                return;
+            }
+            string id = d.MessageId;
+            if (id != null)
+            {
+                try
+                {
+                    client.Edit(id, Embeds.ScreenshotEdit(d), png);
+                    AppLog.Write("Added the Death Recap to the death message.");
+                    OnUi(() =>
+                    {
+                        d.Status = "Posted with the Death Recap";
+                        d.Failed = false;
+                        RaiseDeathChanged(d);
+                    });
+                    return;
+                }
+                catch (Exception e)
+                {
+                    AppLog.Write("Couldn't edit the death message (" + e.Message + "); posting the Death Recap separately.");
+                }
+            }
+            try
+            {
+                d.RecapBy = client;
+                d.RecapMessageId = client.Send(Embeds.ScreenshotMessage(d), png);
+                AppLog.Write("Posted the Death Recap.");
+                OnUi(() =>
+                {
+                    d.Status = "Posted, Death Recap in a separate message";
+                    d.Failed = false;
+                    RaiseDeathChanged(d);
+                });
+            }
+            catch (Exception e)
+            {
+                string msg = e.Message;
+                AppLog.Write("Couldn't post the Death Recap: " + msg);
+                OnUi(() =>
+                {
+                    d.Status = "Death Recap failed: " + msg;
+                    d.Failed = true;
+                    LastError = msg;
+                    RaiseDeathChanged(d);
+                    RaiseStatus();
+                    RaiseNotify("Couldn't post the Death Recap to Discord: " + msg, true);
+                });
+            }
+        }
+
+        static void SaveLocal(Death d, byte[] png, string folder)
+        {
+            if (string.IsNullOrEmpty(folder)) return;
+            try
+            {
+                Directory.CreateDirectory(folder);
+                string name = d.When.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture) + "_" + d.Character + ".png";
+                foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+                File.WriteAllBytes(Path.Combine(folder, name), png);
+            }
+            catch (Exception e)
+            {
+                AppLog.Write("Couldn't save the screenshot: " + e.Message);
+            }
+        }
+
+        // --- events ------------------------------------------------------------------
+
+        void OnUi(Action a)
+        {
+            try
+            {
+                if (!disposed || ui.IsHandleCreated) ui.BeginInvoke(a);
+            }
+            catch (InvalidOperationException)
+            {
+                // the window is gone (shutting down)
+            }
+        }
+
+        void RaiseStatus()
+        {
+            var h = StatusChanged;
+            if (h != null) h();
+        }
+
+        void RaiseDeathChanged(Death d)
+        {
+            var h = DeathChanged;
+            if (h != null) h(d);
+        }
+
+        void RaiseSettingsChanged()
+        {
+            var h = SettingsChanged;
+            if (h != null) h();
+        }
+
+        void RaiseNotify(string message, bool error)
+        {
+            var h = Notify;
+            if (h != null) h(message, error);
+        }
+    }
+}

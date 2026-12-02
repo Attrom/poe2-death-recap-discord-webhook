@@ -1,0 +1,7 @@
+# holds the Discord webhook URL, which lets anyone post to your channel
+config.json
+captures/
+__pycache__/
+# build output
+dist/
+windows/build/
