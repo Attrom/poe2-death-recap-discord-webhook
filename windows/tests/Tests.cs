@@ -15,7 +15,7 @@ using Microsoft.Win32;
 namespace DeathRecapPoster.Tests
 {
     /// <summary>
-    /// Console test runner. Usage: tests.exe [path to a real Client.txt] [path to a Python config.json]
+    /// Console test runner. Usage: tests.exe [path to a real Client.txt] [--visual]
     /// Runs everything in a temporary DRP_TEST_ROOT: no real startup entry, shortcut or settings are touched.
     /// </summary>
     internal static class TestProgram
@@ -39,7 +39,6 @@ namespace DeathRecapPoster.Tests
             var rest = new List<string>(args);
             bool visual = rest.Remove("--visual");
             string realLog = rest.Count > 0 ? rest[0] : null;
-            string pythonConfig = rest.Count > 1 ? rest[1] : null;
 
             Run("parser", TestParser);
             Run("tailer", TestTailer);
@@ -61,7 +60,6 @@ namespace DeathRecapPoster.Tests
             }
             else Console.WriteLine("(screen capture and window tests skipped; pass --visual to run them)");
             if (realLog != null) Run("real log", () => TestRealLog(realLog));
-            if (pythonConfig != null) Run("python config", () => TestPythonConfig(pythonConfig));
 
             try
             {
@@ -288,7 +286,7 @@ namespace DeathRecapPoster.Tests
             s.Save(path);
             string saved = File.ReadAllText(path);
             Check(saved.Contains("\"future_key\""), "unknown key kept");
-            Check(saved.Contains("\"auto_add_new_characters\": false"), "the old auto-add option is kept for the Python version");
+            Check(saved.Contains("\"auto_add_new_characters\": false"), "the old auto-add option is kept");
             Equal(@"C:\x\Client.txt", s.HistoryRead, "history marker read");
             Check(saved.Contains("\n  \"webhook_url\""), "pretty printed");
             Settings again = Settings.Load(path);
@@ -1272,14 +1270,6 @@ namespace DeathRecapPoster.Tests
                 Check(gone.TrueForAll(d => !mine.Contains(d.Character)), "none of your characters' posts is taken back");
                 engine.Dispose();
             }
-        }
-
-        static void TestPythonConfig(string path)
-        {
-            Settings s = Settings.Load(path);
-            Check(DiscordClient.LooksLikeWebhook(s.WebhookUrl), "webhook read from the Python config");
-            Check(s.Characters.Count > 0, "characters read from the Python config");
-            Check(s.LogPath.EndsWith("Client.txt"), "log path read");
         }
     }
 

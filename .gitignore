@@ -1,7 +1,5 @@
-# holds the Discord webhook URL, which lets anyone post to your channel
+# a settings file holds a Discord webhook URL, which lets anyone post to that channel
 config.json
-captures/
-__pycache__/
 # build output
 dist/
 windows/build/

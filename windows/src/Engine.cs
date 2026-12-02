@@ -210,8 +210,8 @@ namespace DeathRecapPoster
             get { return !priming && tailer != null && !paused && discord != null && LastError == null; }
         }
 
-        // One screenshot per death, as the window promises. max_screenshots_per_death is kept in
-        // config.json only for the Python version.
+        // One screenshot per death, as the window promises (max_screenshots_per_death in
+        // config.json is read but not used).
         const int MaxShots = 1;
 
         static bool SameName(string a, string b)

@@ -6,8 +6,7 @@ using System.Text;
 namespace DeathRecapPoster
 {
     /// <summary>
-    /// The settings in config.json. Uses the same keys as the Python version, so its
-    /// config.json can be used as is. Unknown keys are kept when saving.
+    /// The settings in config.json. Unknown keys are kept when saving.
     /// </summary>
     internal sealed class Settings
     {
