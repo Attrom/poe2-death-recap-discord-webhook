@@ -21,7 +21,7 @@ namespace DeathRecapPoster
         public bool CaptureOnRecapClick = true;
         public double[] ButtonRect;
         public double[] CaptureRect;
-        public int CaptureDelayMs = 600;
+        public int CaptureDelayMs = 400;
         public int MaxScreenshotsPerDeath = 1;
         public int ArmTimeoutS = 600;
         public int MaxImageWidth = 1920;

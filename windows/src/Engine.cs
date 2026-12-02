@@ -111,7 +111,7 @@ namespace DeathRecapPoster
         int sessionId;  // changes when SessionDeaths starts over
         public string LastError;
         /// <summary>Clicks elsewhere in the game this soon after a death don't stop the watching (death animation).</summary>
-        public int ClickElsewhereGraceMs = 2000;
+        public int ClickElsewhereGraceMs = 1000;
 
         // Replaceable in tests.
         public Func<IntPtr> FindGameWindow;
