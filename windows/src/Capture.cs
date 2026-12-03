@@ -61,48 +61,9 @@ namespace DeathRecapPoster
         }
     }
 
-    /// <summary>Rectangles stored as fractions [x1, y1, x2, y2] of the game window's client area.</summary>
-    internal static class Frac
-    {
-        public static bool Valid(double[] r)
-        {
-            if (r == null || r.Length != 4) return false;
-            foreach (double v in r)
-            {
-                if (double.IsNaN(v) || v < 0 || v > 1) return false;
-            }
-            return Math.Abs(r[2] - r[0]) > 0.002 && Math.Abs(r[3] - r[1]) > 0.002;
-        }
-
-        public static bool Contains(double[] r, Rectangle client, int x, int y)
-        {
-            if (!Valid(r) || client.Width <= 0 || client.Height <= 0) return false;
-            double fx = (x - client.Left) / (double)client.Width;
-            double fy = (y - client.Top) / (double)client.Height;
-            return Math.Min(r[0], r[2]) <= fx && fx <= Math.Max(r[0], r[2]) && Math.Min(r[1], r[3]) <= fy && fy <= Math.Max(r[1], r[3]);
-        }
-
-        public static Rectangle ToScreen(double[] r, Rectangle client)
-        {
-            double xa = Math.Min(r[0], r[2]), xb = Math.Max(r[0], r[2]);
-            double ya = Math.Min(r[1], r[3]), yb = Math.Max(r[1], r[3]);
-            int left = client.Left + (int)Math.Round(xa * client.Width);
-            int top = client.Top + (int)Math.Round(ya * client.Height);
-            int right = client.Left + (int)Math.Round(xb * client.Width);
-            int bottom = client.Top + (int)Math.Round(yb * client.Height);
-            return new Rectangle(left, top, Math.Max(1, right - left), Math.Max(1, bottom - top));
-        }
-
-        public static string Describe(double[] r)
-        {
-            if (!Valid(r)) return "not set";
-            return string.Format(System.Globalization.CultureInfo.InvariantCulture, "{0:0.000}, {1:0.000} to {2:0.000}, {3:0.000}", r[0], r[1], r[2], r[3]);
-        }
-    }
-
     internal static class ScreenCapture
     {
-        /// <summary>Copies one rectangle of the screen, scaled down to maxWidth if it's wider.</summary>
+        /// <summary>Copies one rectangle of the screen, scaled down to maxWidth if it's wider (maxWidth 0: full size).</summary>
         public static Bitmap Capture(Rectangle r, int maxWidth)
         {
             if (r.Width <= 0 || r.Height <= 0) throw new ArgumentException("empty capture area");
@@ -113,8 +74,25 @@ namespace DeathRecapPoster
                 {
                     g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size, CopyPixelOperation.SourceCopy);
                 }
-                if (maxWidth <= 0 || r.Width <= maxWidth) return full;
-                int h = Math.Max(1, (int)Math.Round(r.Height * (double)maxWidth / r.Width));
+            }
+            catch
+            {
+                full.Dispose();
+                throw;
+            }
+            return ScaleDown(full, maxWidth);
+        }
+
+        /// <summary>
+        /// bmp itself if it's at most maxWidth wide (or maxWidth is 0), else a smaller copy, and
+        /// bmp is disposed.
+        /// </summary>
+        public static Bitmap ScaleDown(Bitmap bmp, int maxWidth)
+        {
+            if (maxWidth <= 0 || bmp.Width <= maxWidth) return bmp;
+            try
+            {
+                int h = Math.Max(1, (int)Math.Round(bmp.Height * (double)maxWidth / bmp.Width));
                 var small = new Bitmap(maxWidth, h, PixelFormat.Format24bppRgb);
                 using (Graphics g = Graphics.FromImage(small))
                 using (var attrs = new ImageAttributes())
@@ -123,16 +101,20 @@ namespace DeathRecapPoster
                     g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                     g.CompositingQuality = CompositingQuality.HighQuality;
                     attrs.SetWrapMode(WrapMode.TileFlipXY); // no dark seams at the edges
-                    g.DrawImage(full, new Rectangle(0, 0, maxWidth, h), 0, 0, full.Width, full.Height, GraphicsUnit.Pixel, attrs);
+                    g.DrawImage(bmp, new Rectangle(0, 0, maxWidth, h), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, attrs);
                 }
-                full.Dispose();
                 return small;
             }
-            catch
+            finally
             {
-                full.Dispose();
-                throw;
+                bmp.Dispose();
             }
+        }
+
+        /// <summary>A copy of part of bmp (part in bmp's pixels, inside it).</summary>
+        public static Bitmap Crop(Bitmap bmp, Rectangle part)
+        {
+            return bmp.Clone(part, PixelFormat.Format24bppRgb);
         }
 
         public static byte[] Png(Bitmap bmp)
@@ -146,8 +128,8 @@ namespace DeathRecapPoster
     }
 
     /// <summary>
-    /// A low-level mouse hook that is only installed while the app waits for the Death Recap
-    /// click. The callback only notes left clicks and returns at once; nothing is ever blocked
+    /// A low-level mouse hook that is only installed while the app watches your death screen
+    /// for the Death Summary. The callback only notes left clicks and returns at once; nothing is ever blocked
     /// or sent to the game. Must be used from the UI thread.
     /// A click is reported when the button is released, with the window that was in front when
     /// it was pressed. A release whose press came before the hook was installed (a button held

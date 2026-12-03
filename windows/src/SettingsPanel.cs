@@ -33,6 +33,7 @@ namespace DeathRecapPoster
             l.AutoSize = true;
             l.MaximumSize = new Size(maxWidth, 0);
             l.ForeColor = Grey;
+            l.UseMnemonic = false;  // shows an & as it is (names can have one)
             l.Margin = new Padding(3, 0, 3, 6);
             return l;
         }
@@ -72,6 +73,18 @@ namespace DeathRecapPoster
         {
             return (int)Math.Round(px * c.DeviceDpi / 96.0);
         }
+
+        /// <summary>Keeps a window within the screen's work area (the screen without the taskbar).</summary>
+        public static void FitToScreen(Form f)
+        {
+            FitToScreen(f, Screen.FromPoint(Cursor.Position).WorkingArea);
+        }
+
+        public static void FitToScreen(Form f, Rectangle workArea)
+        {
+            f.MinimumSize = new Size(Math.Min(f.MinimumSize.Width, workArea.Width), Math.Min(f.MinimumSize.Height, workArea.Height));
+            f.Size = new Size(Math.Min(f.Width, workArea.Width), Math.Min(f.Height, workArea.Height));
+        }
     }
 
     /// <summary>The settings form, used in the setup window and in the main window's Settings tab.</summary>
@@ -85,6 +98,8 @@ namespace DeathRecapPoster
         readonly Button testButton;
         readonly Label testResult;
         readonly TextBox username = new TextBox();
+        readonly Label discordInfo;
+        string linkedId = "", linkedName = "";  // the linked Discord account, as last shown
         readonly Label characterInfo;
         readonly CheckBox postText;
         readonly CheckBox capture;
@@ -137,6 +152,10 @@ namespace DeathRecapPoster
             var optional = Ui.Hint("optional", 200);
             optional.Margin = new Padding(3, 7, 3, 3);
             AddRow(grid, "Name in Discord", username, optional);
+            discordInfo = Ui.Hint("", wide);
+            discordInfo.Margin = new Padding(3, 0, 3, 6);
+            AddRow(grid, "", discordInfo, null);
+            username.TextChanged += delegate { ShowPostName(); };
 
             // Characters: found in the game log, there's nothing to pick.
             characterInfo = Ui.Hint("", wide);
@@ -148,8 +167,8 @@ namespace DeathRecapPoster
                 (setupMode ? "" : " If the app gets one wrong, right-click its death in the Deaths list."), wide), null);
 
             // Posting
-            postText = Ui.Check("Post a message when you die");
-            capture = Ui.Check("Add a Death Recap screenshot when you click the Death Recap button");
+            postText = Ui.Check("Post a message as soon as you die");
+            capture = Ui.Check("Add a screenshot of the Death Summary when you open it in the game");
             var posting = new FlowLayoutPanel();
             posting.FlowDirection = FlowDirection.TopDown;
             posting.AutoSize = true;
@@ -158,6 +177,8 @@ namespace DeathRecapPoster
             posting.Controls.Add(postText);
             posting.Controls.Add(capture);
             AddRow(grid, "Posting", posting, null);
+            AddRow(grid, "", Ui.Hint("Without the first one, a death is posted once it's known how it ended: with its Death Summary screenshot if you open it, else as text when you resurrect. " +
+                                     "With neither, deaths are only listed in the window, not posted.", wide), null);
 
             autostart = Ui.Check("Start with Windows (runs in the tray, no window)");
             AddRow(grid, "Windows", autostart, null);
@@ -174,7 +195,7 @@ namespace DeathRecapPoster
             browseSave = Ui.Button("Browse...");
             browseSave.Click += delegate { BrowseSaveDir(); };
             AddRow(grid, "Keep screenshots in", saveDir, browseSave);
-            AddRow(grid, "", Ui.Hint("Optional: also save each Death Recap screenshot in this folder.", wide), null);
+            AddRow(grid, "", Ui.Hint("Optional: also save each Death Summary screenshot in this folder.", wide), null);
 
             foreach (Control c in new Control[] { webhook, username, logPath, saveDir })
             {
@@ -229,11 +250,46 @@ namespace DeathRecapPoster
                 loading = false;
             }
             ShowCharacters(s);
+            ShowDiscord(s);
             string typed = logPath.Text.Trim();
             bool needed = runningTyped != null
                 ? runningTyped != typed
                 : scanned == null || scanTyped != typed;
             if (rescan || needed) StartScan();
+        }
+
+        /// <summary>Whether a Discord account is linked (that's done from the tray menu).</summary>
+        public void ShowDiscord(Settings s)
+        {
+            linkedId = s.DiscordUserId ?? "";
+            linkedName = s.DiscordName ?? "";
+            ShowPostName();
+        }
+
+        /// <summary>Which name posts are made under, with the name typed now.</summary>
+        void ShowPostName()
+        {
+            var view = new Settings();
+            view.Username = username.Text;
+            view.DiscordUserId = linkedId;
+            view.DiscordName = linkedName;
+            string name = view.PostNameNote("above");
+            if (view.DiscordLinked)
+            {
+                discordInfo.Text = "Linked to Discord as " + linkedName + ": deaths are posted with that account's picture. " + name + " Unlink it from the tray icon's menu.";
+            }
+            else
+            {
+                string text = view.Username.Trim().Length > 0 ? name + " " : "";
+                text += "Leave it empty to use the webhook's own name.";
+                if (DiscordLogin.Offered)
+                {
+                    text += setupMode
+                        ? " After setup, you can link your Discord account from the tray icon's menu, to post with your Discord name and picture."
+                        : " To post with your Discord name and picture, right-click the tray icon and choose Link your Discord account.";
+                }
+                discordInfo.Text = text;
+            }
         }
 
         /// <summary>The app learned something about characters (a new one, another player).</summary>
@@ -315,7 +371,10 @@ namespace DeathRecapPoster
                 SetTestResult("Paste a Discord webhook URL first.", Ui.Bad);
                 return;
             }
-            var client = new DiscordClient(url, username.Text.Trim());
+            // Posted the way deaths will be: with the linked Discord account's picture, if any.
+            Settings view = known != null ? known.Clone() : new Settings();
+            view.Username = username.Text.Trim();
+            var client = new DiscordClient(url, view.PostName(), view.PostAvatar());
             testButton.Enabled = false;
             SetTestResult("Sending...", Ui.Grey);
             ThreadPool.QueueUserWorkItem(delegate
@@ -434,7 +493,7 @@ namespace DeathRecapPoster
         {
             using (var dlg = new FolderBrowserDialog())
             {
-                dlg.Description = "Folder for Death Recap screenshots";
+                dlg.Description = "Folder for Death Summary screenshots";
                 if (saveDir.Text.Trim().Length > 0) dlg.SelectedPath = saveDir.Text.Trim();
                 if (dlg.ShowDialog(this) == DialogResult.OK) saveDir.Text = dlg.SelectedPath;
             }

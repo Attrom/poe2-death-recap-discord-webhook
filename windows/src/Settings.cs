@@ -17,10 +17,11 @@ namespace DeathRecapPoster
         public string LogPath = "";
         public string HistoryRead = "";  // the log whose history was read for characters
         public string Username = "";
+        public string DiscordUserId = "";     // the linked Discord account (from the tray menu), or ""
+        public string DiscordName = "";
+        public string DiscordAvatarUrl = "";
         public bool PostTextOnDeath = true;
         public bool CaptureOnRecapClick = true;
-        public double[] ButtonRect;
-        public double[] CaptureRect;
         public int CaptureDelayMs = 400;
         public int MaxScreenshotsPerDeath = 1;
         public int ArmTimeoutS = 600;
@@ -35,10 +36,90 @@ namespace DeathRecapPoster
         static readonly string[] KnownKeys =
         {
             "webhook_url", "characters", "other_players", "auto_added_characters", "log_history_read",
-            "log_path", "username", "post_text_on_death", "capture_on_recap_click", "button_rect", "capture_rect",
+            "log_path", "username", "post_text_on_death", "capture_on_recap_click",
             "capture_delay_ms", "max_screenshots_per_death", "arm_timeout_s", "max_image_width", "save_dir",
-            "window_class", "window_title", "poll_interval_ms",
+            "window_class", "window_title", "poll_interval_ms", "discord_user_id", "discord_name", "discord_avatar_url",
         };
+
+        public bool DiscordLinked
+        {
+            get { return !string.IsNullOrEmpty(DiscordUserId); }
+        }
+
+        /// <summary>The name posts are made under: the one typed in, else the linked Discord account's. "" = the webhook's own.</summary>
+        public string PostName()
+        {
+            string typed = DiscordLogin.WebhookName(Username);
+            if (typed.Length > 0) return typed;
+            return DiscordLinked ? DiscordLogin.WebhookName(DiscordName) : "";
+        }
+
+        /// <summary>
+        /// Which name posts are made under, in a sentence, and why when a name Discord doesn't
+        /// allow was left out. typedWhere: where the typed name is, as seen from the reader.
+        /// </summary>
+        public string PostNameNote(string typedWhere)
+        {
+            return PostNameNote(typedWhere, false);
+        }
+
+        /// <summary>
+        /// brief: for a tray balloon, which shows at most 255 characters: which name is used first,
+        /// long names shortened, and a name left out only named (Settings says why).
+        /// </summary>
+        public string PostNameNote(string typedWhere, bool brief)
+        {
+            string typed = (Username ?? "").Trim();
+            string linked = DiscordLinked ? (DiscordName ?? "").Trim() : "";
+            string fromTyped = DiscordLogin.WebhookName(typed);
+            string fromLinked = DiscordLogin.WebhookName(linked);
+            bool typedRefused = typed.Length > 0 && fromTyped.Length == 0;
+            // The linked name only matters when no typed name is used.
+            bool linkedRefused = fromTyped.Length == 0 && linked.Length > 0 && fromLinked.Length == 0;
+            string outcome;
+            if (fromTyped.Length > 0) outcome = "Posts are made under the name \"" + Shown(fromTyped, brief) + "\" typed " + typedWhere + ".";
+            else if (fromLinked.Length > 0) outcome = "Posts are made under your Discord name, " + Shown(fromLinked, brief) + ".";
+            else outcome = "Posts are made under the webhook's own name.";
+            if (brief)
+            {
+                if (typedRefused && linkedRefused) return outcome + " (Discord doesn't allow \"" + Shown(typed, true) + "\" or \"" + Shown(linked, true) + "\"; see Settings.)";
+                if (typedRefused || linkedRefused) return outcome + " (Discord doesn't allow \"" + Shown(typedRefused ? typed : linked, true) + "\"; see Settings.)";
+                return outcome;
+            }
+            string note = "";
+            if (typedRefused) note = "Discord doesn't allow the name \"" + typed + "\" typed " + typedWhere + " (" + DiscordLogin.WhyRefused(typed) + "), so it isn't used. ";
+            if (linkedRefused)
+            {
+                return note + "Discord doesn't allow your Discord name \"" + linked + "\" for posts (" + DiscordLogin.WhyRefused(linked) + "), so posts are made under the webhook's own name.";
+            }
+            return note + outcome;
+        }
+
+        // A name as said: shortened in a balloon.
+        static string Shown(string name, bool brief)
+        {
+            return brief && name.Length > 32 ? name.Substring(0, 29) + "..." : name;
+        }
+
+        /// <summary>The picture posts are made with: the linked Discord account's, else "" (the webhook's own).</summary>
+        public string PostAvatar()
+        {
+            return DiscordLinked ? (DiscordAvatarUrl ?? "") : "";
+        }
+
+        public void LinkDiscord(DiscordProfile p)
+        {
+            DiscordUserId = p.Id ?? "";
+            DiscordName = p.Name ?? "";
+            DiscordAvatarUrl = p.AvatarUrl ?? "";
+        }
+
+        public void UnlinkDiscord()
+        {
+            DiscordUserId = "";
+            DiscordName = "";
+            DiscordAvatarUrl = "";
+        }
 
         // --- characters ------------------------------------------------------------------
         //
@@ -205,8 +286,6 @@ namespace DeathRecapPoster
             d["username"] = Username ?? "";
             d["post_text_on_death"] = PostTextOnDeath;
             d["capture_on_recap_click"] = CaptureOnRecapClick;
-            d["button_rect"] = ButtonRect;
-            d["capture_rect"] = CaptureRect;
             d["capture_delay_ms"] = CaptureDelayMs;
             d["max_screenshots_per_death"] = MaxScreenshotsPerDeath;
             d["arm_timeout_s"] = ArmTimeoutS;
@@ -215,6 +294,9 @@ namespace DeathRecapPoster
             d["window_class"] = WindowClass ?? "";
             d["window_title"] = WindowTitle ?? "";
             d["poll_interval_ms"] = PollIntervalMs;
+            d["discord_user_id"] = DiscordUserId ?? "";
+            d["discord_name"] = DiscordName ?? "";
+            d["discord_avatar_url"] = DiscordAvatarUrl ?? "";
             foreach (KeyValuePair<string, object> kv in extra)
             {
                 if (!d.ContainsKey(kv.Key)) d[kv.Key] = kv.Value;
@@ -234,8 +316,6 @@ namespace DeathRecapPoster
             s.Username = Json.GetString(d, "username", s.Username);
             s.PostTextOnDeath = Json.GetBool(d, "post_text_on_death", s.PostTextOnDeath);
             s.CaptureOnRecapClick = Json.GetBool(d, "capture_on_recap_click", s.CaptureOnRecapClick);
-            s.ButtonRect = Json.GetRect(d, "button_rect");
-            s.CaptureRect = Json.GetRect(d, "capture_rect");
             s.CaptureDelayMs = Clamp(Json.GetInt(d, "capture_delay_ms", s.CaptureDelayMs), 0, 10000);
             s.MaxScreenshotsPerDeath = Clamp(Json.GetInt(d, "max_screenshots_per_death", s.MaxScreenshotsPerDeath), 1, 10);
             s.ArmTimeoutS = Clamp(Json.GetInt(d, "arm_timeout_s", s.ArmTimeoutS), 10, 86400);
@@ -244,6 +324,9 @@ namespace DeathRecapPoster
             s.WindowClass = Json.GetString(d, "window_class", s.WindowClass);
             s.WindowTitle = Json.GetString(d, "window_title", s.WindowTitle);
             s.PollIntervalMs = Clamp(Json.GetInt(d, "poll_interval_ms", s.PollIntervalMs), 50, 5000);
+            s.DiscordUserId = Json.GetString(d, "discord_user_id", s.DiscordUserId).Trim();
+            s.DiscordName = Json.GetString(d, "discord_name", s.DiscordName);
+            s.DiscordAvatarUrl = Json.GetString(d, "discord_avatar_url", s.DiscordAvatarUrl).Trim();
             // A character can't be both yours and someone else's: yours wins.
             foreach (string c in s.Characters) Remove(s.OtherPlayers, c);
             s.AutoAdded.RemoveAll(n => !s.IsMine(n));

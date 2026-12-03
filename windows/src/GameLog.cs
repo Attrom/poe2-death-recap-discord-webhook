@@ -30,14 +30,19 @@ namespace DeathRecapPoster
         public bool Earlier;      // happened before the app started; never posted
         public long ArmedAtMs;
         public int Shots;
+        public bool DeathScreenSeen;       // a screenshot after a click showed the death screen (UI thread only)
+        public bool TextHeld;              // text posts are off: posted with its Death Summary, or as text if you resurrect without it (UI thread only)
+        public int BlankShots;             // screenshots after a click in a row that came out blank (UI thread only)
+        public bool RecapPending;          // its Death Summary screenshot is queued or being posted (UI thread only)
         public bool JustAdded;             // the first death seen of this name
         public volatile bool Retracted;    // turned out to be someone else's: its post is taken back
         public volatile bool PostPending;  // its text post is queued or being sent
         public volatile DiscordClient PostedBy;    // the webhook its text post went to
-        public volatile string RecapMessageId;     // a Death Recap posted as its own message
+        public volatile string RecapMessageId;     // a Death Summary screenshot posted as its own message
         public volatile DiscordClient RecapBy;     // the webhook that message went to
         public int Session;                        // the game session it was counted in
         public volatile string MessageId;  // set by the posting thread
+        public volatile bool WasOnDiscord; // a message of it was posted (set by the posting thread)
         public string Status = "";         // UI thread only
         public bool Failed;                // UI thread only
     }
@@ -519,11 +524,13 @@ namespace DeathRecapPoster
             {
                 candidates.Add(System.IO.Path.Combine(lib, "steamapps", "common", "Path of Exile 2", "logs", "Client.txt"));
             }
-            foreach (char drive in "CDEFGHIJ")
+            // Only the PC's own drives: on a network drive that's gone, File.Exists can hang for
+            // seconds, and this also runs on the app's window thread.
+            foreach (string drive in LocalDriveRoots())
             {
                 foreach (string steam in new[] { @"Program Files (x86)\Steam", "SteamLibrary", "Steam", @"Games\Steam" })
                 {
-                    candidates.Add(drive + @":\" + steam + @"\steamapps\common\Path of Exile 2\logs\Client.txt");
+                    candidates.Add(drive + steam + @"\steamapps\common\Path of Exile 2\logs\Client.txt");
                 }
             }
             string best = null;
@@ -547,6 +554,29 @@ namespace DeathRecapPoster
                 }
             }
             return best;
+        }
+
+        /// <summary>The roots (C:\ and so on) of the PC's own drives: not network, CD/DVD or RAM drives.</summary>
+        internal static List<string> LocalDriveRoots()
+        {
+            var roots = new List<string>();
+            try
+            {
+                foreach (DriveInfo d in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (d.DriveType == DriveType.Fixed || d.DriveType == DriveType.Removable) roots.Add(d.Name);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return roots;
         }
 
         static List<string> SteamLibraries()

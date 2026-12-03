@@ -9,17 +9,9 @@ namespace DeathRecapPoster
         public const int WH_MOUSE_LL = 14;
         public const int WM_LBUTTONDOWN = 0x0201;
         public const int WM_LBUTTONUP = 0x0202;
-        public const int WM_HOTKEY = 0x0312;
         public const uint LLMHF_INJECTED = 0x01;
         public const uint LLMHF_LOWER_IL_INJECTED = 0x02;
-        public const uint MOD_ALT = 0x0001;
-        public const uint MOD_CONTROL = 0x0002;
-        public const uint MOD_NOREPEAT = 0x4000;
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-        public const int WS_EX_TOPMOST = 0x00000008;
-        public const int WS_EX_TRANSPARENT = 0x00000020;
-        public const int WS_EX_TOOLWINDOW = 0x00000080;
-        public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int ASFW_ANY = -1;
         public const int SW_RESTORE = 9;
 
@@ -98,14 +90,6 @@ namespace DeathRecapPoster
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         public static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]

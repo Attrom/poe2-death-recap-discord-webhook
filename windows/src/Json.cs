@@ -225,27 +225,5 @@ namespace DeathRecapPoster
             }
             return result;
         }
-
-        public static double[] GetRect(Dictionary<string, object> d, string key)
-        {
-            object v;
-            if (!d.TryGetValue(key, out v)) return null;
-            var items = v as IEnumerable;
-            if (items == null || v is string) return null;
-            var result = new List<double>();
-            foreach (object item in items)
-            {
-                if (item == null || item is string || item is bool) return null;
-                try
-                {
-                    result.Add(Convert.ToDouble(item, CultureInfo.InvariantCulture));
-                }
-                catch (Exception)
-                {
-                    return null;
-                }
-            }
-            return result.Count == 4 ? result.ToArray() : null;
-        }
     }
 }

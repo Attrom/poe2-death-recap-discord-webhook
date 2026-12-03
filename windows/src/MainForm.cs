@@ -36,6 +36,7 @@ namespace DeathRecapPoster
             StartPosition = FormStartPosition.CenterScreen;
             Size = new Size(Ui.Scale(this, 860), Ui.Scale(this, 640));
             MinimumSize = new Size(Ui.Scale(this, 620), Ui.Scale(this, 460));
+            Ui.FitToScreen(this);
 
             // Header: status
             var header = new TableLayoutPanel();
@@ -104,8 +105,8 @@ namespace DeathRecapPoster
             settingsPage.Controls.Add(settingsPanel);
             settingsPage.Controls.Add(buttons);
 
-            // Tab 3: Death Recap screenshot
-            var recapTab = new TabPage("Death Recap screenshot");
+            // Tab 3: Death Summary screenshot
+            var recapTab = new TabPage("Death Summary screenshot");
             recapPage = new RecapPage(app, engine, this);
             recapPage.Dock = DockStyle.Fill;
             recapTab.Controls.Add(recapPage);
@@ -154,7 +155,6 @@ namespace DeathRecapPoster
             if (e.CloseReason == CloseReason.UserClosing && !app.Quitting)
             {
                 e.Cancel = true;
-                if (recapPage.Calibrating) recapPage.CancelCalibration();
                 Hide();
                 app.HiddenToTray();
                 return;
@@ -167,7 +167,6 @@ namespace DeathRecapPoster
             engine.DeathAdded -= OnDeathAdded;
             engine.DeathChanged -= OnDeathChanged;
             engine.StatusChanged -= UpdateStatus;
-            recapPage.CancelCalibration();
             base.OnFormClosed(e);
         }
 
@@ -257,7 +256,7 @@ namespace DeathRecapPoster
                 return;
             }
             Settings s = engine.Settings;
-            if (d.Failed && !d.Earlier && d.Owner == DeathOwner.Mine && d.MessageId == null && !d.PostPending)
+            if (d.Failed && !d.Earlier && d.Owner == DeathOwner.Mine && d.MessageId == null && !d.PostPending && !d.RecapPending)
             {
                 menu.Items.Add("Post it again", null, delegate { engine.Retry(d); });
             }
@@ -299,6 +298,7 @@ namespace DeathRecapPoster
         public void SettingsChangedOutside()
         {
             settingsPanel.ShowCharacters(engine.Settings);
+            settingsPanel.ShowDiscord(engine.Settings);
             if (!settingsDirty) LoadSettings(false);
         }
 
@@ -356,23 +356,18 @@ namespace DeathRecapPoster
         }
     }
 
-    /// <summary>The "Death Recap screenshot" tab: calibration, delay and a preview.</summary>
+    /// <summary>The "Death Summary screenshot" tab: how it works, the wait after a click, and tests.</summary>
     internal sealed class RecapPage : UserControl
     {
         readonly TrayApp app;
         readonly Engine engine;
         readonly Form owner;
-        readonly Label buttonState;
-        readonly Label areaState;
-        readonly Button calibrateButton;
-        readonly Button cancelButton;
-        readonly Label prompt;
+        readonly Label state;
         readonly NumericUpDown delay = new NumericUpDown();
         readonly Button previewButton;
+        readonly Button fileButton;
         readonly Label previewLabel;
         readonly PictureBox preview = new PictureBox();
-        Calibrator calibrator;
-        HintOverlay overlay;
         bool loading;
 
         public RecapPage(TrayApp app, Engine engine, Form owner)
@@ -392,63 +387,57 @@ namespace DeathRecapPoster
             stack.Dock = DockStyle.Top;
 
             var intro = Ui.Hint(
-                "After you die, click the Death Recap button in the game. A moment later one screenshot of the recap is taken and added to that death's Discord message.\n\n" +
-                "To follow GGG's rules for tools, the mouse is only watched from your death until you click elsewhere in the game or change area, only your own click on the button counts, " +
-                "and at most one screenshot is taken per death. Nothing is ever clicked or typed into the game.\n\n" +
-                "Needs Death Recap in the game (Path of Exile 2 1.0, December 11, 2026). Play in windowed or borderless windowed mode: exclusive fullscreen can give black screenshots.",
+                "After you die, open the Death Summary in the game (the button left of Resurrect at Checkpoint). A moment later one screenshot is taken, " +
+                "and the Death Summary panel is added to that death's Discord message. There's nothing to set up.\n\n" +
+                "After each of your clicks in the game while you're dead, the app looks for two texts the game always shows the same way. " +
+                "The title DEATH SUMMARY: the panel is open, so it's posted. The red YOU HAVE DIED: you're still on the death screen, so it waits for your next click. " +
+                "Neither: you resurrected, so it stops watching (not after a click on the game's Death Screen Visibility box, which hides the death screen). " +
+                "If it can't tell (a text half hidden, a blank screenshot), it waits for your next click. After two blank screenshots in a row it stops, as the Death Summary can't be seen.\n\n" +
+                "To follow GGG's rules for tools, the mouse is only watched from your death until then, each of your own clicks gives at most one screenshot, " +
+                "and only one is posted per death. Nothing is ever clicked or typed into the game.\n\n" +
+                "Needs the Death Summary in the game (Path of Exile 2 1.0, December 11, 2026). Play in windowed or borderless windowed mode: exclusive fullscreen can give black screenshots.",
                 wide);
             intro.ForeColor = SystemColors.ControlText;
             intro.Margin = new Padding(3, 3, 3, 12);
             stack.Controls.Add(intro);
 
-            buttonState = Ui.Label("");
-            buttonState.Font = Ui.Bold;
-            areaState = Ui.Label("");
-            areaState.Margin = new Padding(3, 0, 3, 8);
-            stack.Controls.Add(buttonState);
-            stack.Controls.Add(areaState);
-
-            calibrateButton = Ui.Button("Set up the Death Recap button...");
-            calibrateButton.Click += delegate { StartCalibration(); };
-            cancelButton = Ui.Button("Cancel");
-            cancelButton.Visible = false;
-            cancelButton.Click += delegate { CancelCalibration(); };
-            stack.Controls.Add(Ui.Row(calibrateButton, cancelButton));
-            stack.Controls.Add(Ui.Hint("Die in the game and stay on the death screen first. You'll hover over the corners of the button and of the recap panel, pressing Ctrl+Alt+M at each.", wide));
-            prompt = Ui.Label("");
-            prompt.Font = Ui.Bold;
-            prompt.ForeColor = Ui.Bad;
-            prompt.MaximumSize = new Size(wide, 0);
-            prompt.Visible = false;
-            stack.Controls.Add(prompt);
+            state = Ui.Label("");
+            state.Font = Ui.Bold;
+            state.Margin = new Padding(3, 0, 3, 8);
+            stack.Controls.Add(state);
 
             delay.Minimum = 100;
             delay.Maximum = 5000;
             delay.Increment = 100;
             delay.Width = Ui.Scale(this, 80);
             delay.ValueChanged += delegate { DelayChanged(); };
-            var delayLabel = Ui.Label("Wait after the click:");
-            var ms = Ui.Label("ms, so the recap is open when the screenshot is taken");
+            var delayLabel = Ui.Label("Wait after a click:");
+            var ms = Ui.Label("ms, so the Death Summary is open when the screenshot is taken");
             stack.Controls.Add(Ui.Row(delayLabel, delay, ms));
 
             previewButton = Ui.Button("Take a test screenshot");
             previewButton.Click += delegate { TakePreview(); };
-            previewLabel = Ui.Hint("Shows what would be captured. It isn't posted.", wide);
-            previewLabel.Margin = new Padding(6, 8, 3, 3);
-            stack.Controls.Add(Ui.Row(previewButton, previewLabel));
+            int beside = wide - Ui.Scale(this, 230); // room for the button
+            var previewHint = Ui.Hint("Switches to the game and takes one screenshot. Nothing is posted.", beside);
+            previewHint.Margin = new Padding(6, 8, 3, 3);
+            stack.Controls.Add(Ui.Row(previewButton, previewHint));
+            fileButton = Ui.Button("Check a saved screenshot...");
+            fileButton.Click += delegate { CheckFile(); };
+            var fileHint = Ui.Hint("A picture of the whole game window (PNG, JPG or BMP), such as one taken with the game's screenshot key. Nothing is posted.", beside);
+            fileHint.Margin = new Padding(6, 8, 3, 3);
+            stack.Controls.Add(Ui.Row(fileButton, fileHint));
+            previewLabel = Ui.Hint("", wide);
+            previewLabel.ForeColor = SystemColors.ControlText;
+            previewLabel.Margin = new Padding(3, 8, 3, 3);
+            stack.Controls.Add(previewLabel);
             preview.SizeMode = PictureBoxSizeMode.Zoom;
-            preview.Size = new Size(Ui.Scale(this, 480), Ui.Scale(this, 200));
+            preview.Size = new Size(Ui.Scale(this, 480), Ui.Scale(this, 300));
             preview.BorderStyle = BorderStyle.FixedSingle;
             preview.Visible = false;
             stack.Controls.Add(preview);
 
             Controls.Add(stack);
             UpdateState();
-        }
-
-        public bool Calibrating
-        {
-            get { return calibrator != null; }
         }
 
         public void UpdateState()
@@ -458,13 +447,10 @@ namespace DeathRecapPoster
             loading = true;
             delay.Value = Math.Max(delay.Minimum, Math.Min(delay.Maximum, s.CaptureDelayMs));
             loading = false;
-            if (!s.CaptureOnRecapClick) buttonState.Text = "Screenshots are turned off in Settings.";
-            else if (Frac.Valid(s.ButtonRect)) buttonState.Text = "The Death Recap button is set up. Screenshots are on.";
-            else buttonState.Text = "The Death Recap button isn't set up yet, so no screenshots are taken.";
-            buttonState.ForeColor = s.CaptureOnRecapClick && Frac.Valid(s.ButtonRect) ? Ui.Good : Ui.Grey;
-            areaState.Text = Frac.Valid(s.ButtonRect)
-                ? "Screenshot area: " + (Frac.Valid(s.CaptureRect) ? "the recap panel" : "the whole game window")
-                : "";
+            if (!s.CaptureOnRecapClick) state.Text = "Screenshots are turned off in Settings.";
+            else if (engine.Armed != null) state.Text = "Screenshots are on. Watching your death screen now.";
+            else state.Text = "Screenshots are on.";
+            state.ForeColor = s.CaptureOnRecapClick ? Ui.Good : Ui.Grey;
         }
 
         void DelayChanged()
@@ -472,77 +458,6 @@ namespace DeathRecapPoster
             if (loading) return;
             engine.Settings.CaptureDelayMs = (int)delay.Value;
             app.SaveSettings(true);
-        }
-
-        void StartCalibration()
-        {
-            if (calibrator != null) return;
-            var c = new Calibrator(engine.FindGameWindow);
-            string error = c.Start();
-            if (error != null)
-            {
-                ShowPrompt(error);
-                return;
-            }
-            calibrator = c;
-            engine.Calibrating = true;
-            c.Prompt += ShowPrompt;
-            c.Finished += CalibrationFinished;
-            calibrateButton.Enabled = false;
-            cancelButton.Visible = true;
-            overlay = new HintOverlay();
-            ShowPrompt(c.CurrentStep);
-        }
-
-        void ShowPrompt(string text)
-        {
-            prompt.Text = text;
-            prompt.Visible = text.Length > 0;
-            if (overlay != null && !overlay.IsDisposed) overlay.ShowText(text, engine.FindGameWindow());
-        }
-
-        void CalibrationFinished(double[] button, double[] capture, string error)
-        {
-            EndCalibration();
-            if (error != null)
-            {
-                ShowPrompt(error);
-                return;
-            }
-            engine.Settings.ButtonRect = button;
-            engine.Settings.CaptureRect = capture;
-            string saveError = app.SaveSettings(true);
-            ShowPrompt(saveError ?? "Done. The next time you click Death Recap after a death, a screenshot is posted.");
-            prompt.ForeColor = saveError == null ? Ui.Good : Ui.Bad;
-            UpdateState();
-        }
-
-        public void CancelCalibration()
-        {
-            if (calibrator == null) return;
-            EndCalibration();
-            ShowPrompt("Cancelled. Nothing was changed.");
-        }
-
-        void EndCalibration()
-        {
-            if (calibrator != null)
-            {
-                calibrator.Prompt -= ShowPrompt;
-                calibrator.Finished -= CalibrationFinished;
-                calibrator.Dispose();
-                calibrator = null;
-            }
-            if (overlay != null)
-            {
-                overlay.Close();
-                overlay.Dispose();
-                overlay = null;
-            }
-            engine.Calibrating = false;
-            calibrateButton.Enabled = true;
-            cancelButton.Visible = false;
-            prompt.ForeColor = Ui.Bad;
         }
 
         /// <summary>One capture, on this button click, shown here and never posted.</summary>
@@ -564,37 +479,148 @@ namespace DeathRecapPoster
             {
                 timer.Stop();
                 timer.Dispose();
-                string text;
-                try
+                Rectangle client = GameWindow.ClientRect(game);
+                int maxWidth = engine.Settings.MaxImageWidth;
+                RunCheck(() => DeathScreen.Take(ScreenCapture.Capture, client, maxWidth, true), "The screenshot", () =>
                 {
-                    Settings s = engine.Settings;
-                    Rectangle area = GameWindow.ClientRect(game);
-                    Rectangle region = Frac.Valid(s.CaptureRect) ? Frac.ToScreen(s.CaptureRect, area) : area;
-                    Bitmap bmp = ScreenCapture.Capture(region, s.MaxImageWidth);
-                    Image old = preview.Image;
-                    preview.Image = bmp;
-                    if (old != null) old.Dispose();
-                    preview.Visible = true;
-                    text = "Preview only, not posted: " + bmp.Width + " x " + bmp.Height + " pixels of " + (Frac.Valid(s.CaptureRect) ? "the recap panel." : "the game window.");
-                }
-                catch (Exception e)
-                {
-                    text = "The test screenshot failed: " + e.Message;
-                }
-                previewLabel.Text = text;
-                previewButton.Enabled = true;
-                app.ShowWindow();
+                    previewButton.Enabled = true;
+                    app.ShowWindow();
+                });
             };
             timer.Start();
         }
 
+        /// <summary>Checks a picture saved earlier, as if it had been taken after a click. Nothing is posted.</summary>
+        void CheckFile()
+        {
+            string path;
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "Check a saved screenshot";
+                dlg.Filter = "Pictures (*.png, *.jpg, *.bmp)|*.png;*.jpg;*.jpeg;*.bmp|All files|*.*";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                path = dlg.FileName;
+            }
+            fileButton.Enabled = false;
+            int maxWidth = engine.Settings.MaxImageWidth;
+            RunCheck(() =>
+            {
+                using (Bitmap picture = LoadPicture(path)) return DeathScreen.Analyze(picture, maxWidth, true);
+            }, "\"" + Path.GetFileName(path) + "\"", () => fileButton.Enabled = true);
+        }
+
+        static Bitmap LoadPicture(string path)
+        {
+            using (var stream = File.OpenRead(path))
+            {
+                Image img;
+                try
+                {
+                    img = Image.FromStream(stream);
+                }
+                catch (ArgumentException)
+                {
+                    throw new InvalidOperationException("it isn't a picture this app can read (PNG, JPG or BMP).");
+                }
+                using (img) return new Bitmap(img);
+            }
+        }
+
+        /// <summary>Runs a check on a pool thread (it takes a moment) and shows the result here.</summary>
+        void RunCheck(Func<DeathScreenShot> work, string what, Action done)
+        {
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                DeathScreenShot shot = null;
+                Exception error = null;
+                try
+                {
+                    shot = work();
+                }
+                catch (Exception e)
+                {
+                    error = e;
+                }
+                try
+                {
+                    BeginInvoke(new Action(() => ShowResult(shot, error, what, done)));
+                }
+                catch (InvalidOperationException)
+                {
+                    if (shot != null) shot.Dispose();
+                }
+            });
+        }
+
+        void ShowResult(DeathScreenShot shot, Exception error, string what, Action done)
+        {
+            done();
+            if (IsDisposed)
+            {
+                if (shot != null) shot.Dispose();
+                return;
+            }
+            if (error != null)
+            {
+                previewLabel.Text = "The check failed: " + error.Message;
+                return;
+            }
+            try
+            {
+                previewLabel.Text = "Test only, nothing posted. " + Explain(shot, what);
+                Bitmap show;
+                if (shot.View == DeathView.Summary)
+                {
+                    show = shot.Image;
+                    shot.Image = null;
+                }
+                else
+                {
+                    show = shot.Screen;
+                    shot.Screen = null;
+                }
+                Image old = preview.Image;
+                preview.Image = show;
+                if (old != null) old.Dispose();
+                preview.Visible = show != null;
+            }
+            finally
+            {
+                shot.Dispose();
+            }
+        }
+
+        internal static string Explain(DeathScreenShot shot, string what)
+        {
+            string summary = DeathScreenShot.Likeness(shot.Summary.Score), died = DeathScreenShot.Likeness(shot.Died.Score);
+            if (shot.View == DeathView.Summary)
+            {
+                return what + " shows the Death Summary (likeness " + summary + "), so this is the picture that would be posted, " +
+                       shot.Image.Width + " x " + shot.Image.Height + " pixels.";
+            }
+            if (shot.View == DeathView.YouHaveDied)
+            {
+                return what + " shows YOU HAVE DIED (likeness " + died + "), not the Death Summary (" + summary + "). " +
+                       "After a click, that means you're still on the death screen, so the app would wait for your next click.";
+            }
+            string needed = DeathScreenShot.Likeness(DeathScreen.Threshold);
+            if (shot.View == DeathView.Unclear && shot.Blank)
+            {
+                return what + " is blank, so the app can't tell what it shows. After a click it would wait for the next one, and stop watching if that's blank too. " +
+                       "If the game is in exclusive fullscreen, switch it to windowed or borderless windowed.";
+            }
+            if (shot.View == DeathView.Unclear)
+            {
+                return what + " shows something only partly like DEATH SUMMARY (likeness " + summary + ") or YOU HAVE DIED (" + died + "); " +
+                       needed + " is needed. Something may be over the text, so the app can't tell and would wait for your next click.";
+            }
+            return what + " shows neither DEATH SUMMARY (likeness " + summary + ") nor YOU HAVE DIED (" + died + "); " +
+                   needed + " is needed. After a click, that means you resurrected, so the app would stop watching.";
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing)
-            {
-                CancelCalibration();
-                if (preview.Image != null) preview.Image.Dispose();
-            }
+            if (disposing && preview.Image != null) preview.Image.Dispose();
             base.Dispose(disposing);
         }
     }

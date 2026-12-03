@@ -12,15 +12,23 @@ namespace DeathRecapPoster
 {
     internal sealed class DiscordException : Exception
     {
+        /// <summary>The HTTP status Discord answered with, or 0 if there was no answer.</summary>
+        public readonly int Status;
+
         public DiscordException(string message) : base(message)
         {
+        }
+
+        public DiscordException(int status, string message) : base(message)
+        {
+            Status = status;
         }
     }
 
     /// <summary>Posts and edits messages through a Discord webhook. Calls block; use them off the UI thread.</summary>
     internal sealed class DiscordClient
     {
-        public const string ImageName = "death-recap.png";
+        public const string ImageName = "death-summary.png";
         static readonly string[] Prefixes =
         {
             "https://discord.com/api/webhooks/",
@@ -32,9 +40,12 @@ namespace DeathRecapPoster
         readonly string basePath;
         readonly List<string> query = new List<string>();
         readonly string username;
+        readonly string avatarUrl;
 
-        public DiscordClient(string webhookUrl, string username)
+        /// <summary>username and avatarUrl (optional) replace the webhook's own name and picture on new posts.</summary>
+        public DiscordClient(string webhookUrl, string username, string avatarUrl = null)
         {
+            this.avatarUrl = (avatarUrl ?? "").Trim();
             string url = (webhookUrl ?? "").Trim();
             int hash = url.IndexOf('#');
             if (hash >= 0) url = url.Substring(0, hash);
@@ -80,8 +91,30 @@ namespace DeathRecapPoster
         public string Send(Dictionary<string, object> payload, byte[] png)
         {
             var p = new Dictionary<string, object>(payload);
-            if (username.Length > 0 && !p.ContainsKey("username")) p["username"] = username;
-            Dictionary<string, object> response = Request("POST", Url("", true), p, png);
+            bool profile = false;
+            if (username.Length > 0 && !p.ContainsKey("username"))
+            {
+                p["username"] = username;
+                profile = true;
+            }
+            if (avatarUrl.Length > 0 && !p.ContainsKey("avatar_url"))
+            {
+                p["avatar_url"] = avatarUrl;
+                profile = true;
+            }
+            Dictionary<string, object> response;
+            try
+            {
+                response = Request("POST", Url("", true), p, png);
+            }
+            catch (DiscordException e)
+            {
+                // Discord refuses some names and picture links: post with the webhook's own instead.
+                if (!profile || e.Status != 400) throw;
+                AppLog.Write("Discord refused the name or picture (" + e.Message + "); posting with the webhook's own.");
+                p = new Dictionary<string, object>(payload);
+                response = Request("POST", Url("", true), p, png);
+            }
             object id;
             if (response.TryGetValue("id", out id) && id != null) return Convert.ToString(id, CultureInfo.InvariantCulture);
             return null;
@@ -199,7 +232,7 @@ namespace DeathRecapPoster
                         Thread.Sleep((int)(Math.Min(wait, 30) * 1000) + 100);
                         continue;
                     }
-                    throw new DiscordException("HTTP " + code + ": " + (text.Length > 300 ? text.Substring(0, 300) : text));
+                    throw new DiscordException(code, "HTTP " + code + ": " + (text.Length > 300 ? text.Substring(0, 300) : text));
                 }
                 catch (IOException e)
                 {
@@ -337,7 +370,7 @@ namespace DeathRecapPoster
             {
                 string id = client.Send(Obj("embeds", One(embed), "allowed_mentions", NoMentions()), null);
                 if (string.IsNullOrEmpty(id)) return "Discord didn't return a message id.";
-                embed["description"] = "Deaths will be posted here.\nThis image was added by editing the message, like a Death Recap screenshot.";
+                embed["description"] = "Deaths will be posted here.\nThis image was added by editing the message, like a Death Summary screenshot.";
                 WithImage(embed);
                 client.Edit(id, Obj("embeds", One(embed), "attachments", One(Obj("id", 0, "filename", DiscordClient.ImageName))), TestImage());
                 return null;

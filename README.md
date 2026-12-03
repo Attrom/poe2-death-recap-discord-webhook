@@ -10,6 +10,8 @@ Posts your Path of Exile 2 deaths to a Discord channel. For Windows 10 and 11, n
 
 It runs in the tray and posts every death. Your characters are found in the game's log, so there's nothing to pick. Click the tray icon to see what was posted or to change settings.
 
+From Path of Exile 2 1.0 (December 11): after a death, click the game's **Death Summary** button, and a screenshot of it is added to the post. Play in windowed or borderless windowed mode for that.
+
 Keep your webhook URL private: anyone who has it can post to your channel.
 
 ## Uninstall
@@ -18,4 +20,4 @@ Windows **Settings → Apps → Death Recap Poster → Uninstall**.
 
 ---
 
-Not affiliated with or endorsed by Grinding Gear Games. It reads the game's log file and never sends input to the game or reads its memory; use it at your own risk. To build the exe yourself, run `windows\build.cmd`.
+Not affiliated with or endorsed by Grinding Gear Games. It reads the game's log file and, while you're dead, takes one screenshot after each of your clicks to see whether the Death Summary is open. It never sends input to the game or reads its memory; use it at your own risk. To build the exe yourself, run `windows\build.cmd`.

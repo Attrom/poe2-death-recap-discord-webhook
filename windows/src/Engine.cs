@@ -65,8 +65,9 @@ namespace DeathRecapPoster
 
     /// <summary>
     /// Follows the game log and posts deaths. Lives on the UI thread: the log is polled with a
-    /// UI timer and the mouse hook calls back on the UI thread. Only Discord requests run on
-    /// the posting thread.
+    /// UI timer and the mouse hook calls back on the UI thread. Discord requests run on the
+    /// posting thread, and each screenshot is taken and checked on a pool thread, so the mouse
+    /// never waits for it.
     /// </summary>
     internal sealed class Engine : IDisposable
     {
@@ -97,21 +98,45 @@ namespace DeathRecapPoster
         // a new name that dies is someone else, since you haven't left your death screen or revived.
         Death lastOwnDeath;
         readonly List<string> diedHere = new List<string>();  // names that died since the last loading screen
+        // The death whose click is being looked at: from the click, through the wait and the
+        // screenshot, until it's known what the screenshot shows. Clicks meanwhile are ignored.
         Death pending;
+        long pendingClickMs;
+        Point pendingClickAt;  // where in the game window
+        Size pendingWindow;    // the game window's size then
+        int captureId;  // changes with every screenshot and every Disarm, so a late result is dropped
         bool priming;
         int primeGeneration;
         long lastDetectMs = -1000000;
         bool started;
         bool disposed;
         bool paused;
-        bool calibrating;
 
         public readonly List<Death> Deaths = new List<Death>();
         public int SessionDeaths;
         int sessionId;  // changes when SessionDeaths starts over
-        public string LastError;
-        /// <summary>Clicks elsewhere in the game this soon after a death don't stop the watching (death animation).</summary>
-        public int ClickElsewhereGraceMs = 1000;
+        // The last problem of each kind, until it's over: posting to Discord, watching for the Death
+        // Summary (the mouse or screenshots), reading the game log. One kind doesn't clear another.
+        string postError, watchError, logError;
+
+        /// <summary>The problem to show, or null. A failed post first: deaths aren't getting to Discord.</summary>
+        public string LastError
+        {
+            get { return postError ?? watchError ?? logError; }
+        }
+        /// <summary>
+        /// The death screen only comes up after the death animation. Until it has been seen, a
+        /// screenshot this soon after the death that shows neither text means the animation is
+        /// still playing, not that you resurrected.
+        /// </summary>
+        public int DeathAnimationMs = 2000;
+
+        public const string WaitingStatus = "Waiting for the Death Summary (posted as text if you resurrect without it)";
+        public const string ResurrectedStatus = "Posted; you resurrected without opening the Death Summary";
+        /// <summary>LastError when screenshots of the game keep coming out blank.</summary>
+        public const string BlankProblem = "Screenshots of the game come out blank. Play in windowed or borderless windowed mode for the Death Summary screenshot.";
+        const string ScreenshotFailed = "Screenshot failed: ";
+        const string WatchFailed = "Couldn't watch for the Death Summary click.";
 
         // Replaceable in tests.
         public Func<IntPtr> FindGameWindow;
@@ -128,7 +153,7 @@ namespace DeathRecapPoster
             FindGameWindow = () => GameWindow.Find(this.settings);
             DetectLog = () => LogLocator.Detect(this.settings);
             pollTimer.Tick += delegate { PollNow(); };
-            captureTimer.Tick += delegate { CaptureNow(); };
+            captureTimer.Tick += delegate { CaptureDue(); };
         }
 
         // --- state for the UI --------------------------------------------------------
@@ -158,6 +183,12 @@ namespace DeathRecapPoster
             get { return hook.Installed; }
         }
 
+        /// <summary>A click is being looked at: waiting for its screenshot, or for what it shows.</summary>
+        public bool Checking
+        {
+            get { return pending != null; }
+        }
+
         public bool HasWebhook
         {
             get { return discord != null; }
@@ -174,21 +205,9 @@ namespace DeathRecapPoster
             }
         }
 
-        /// <summary>While the button is being set up, clicks on it must not take screenshots.</summary>
-        public bool Calibrating
-        {
-            get { return calibrating; }
-            set
-            {
-                calibrating = value;
-                if (value) Disarm("setting up the button");
-                RaiseStatus();
-            }
-        }
-
         public bool CaptureReady
         {
-            get { return settings.CaptureOnRecapClick && Frac.Valid(settings.ButtonRect) && !paused && !calibrating; }
+            get { return settings.CaptureOnRecapClick && !paused; }
         }
 
         public string Headline
@@ -199,8 +218,7 @@ namespace DeathRecapPoster
                 if (tailer == null) return "Game log not found";
                 if (paused) return "Paused: deaths aren't posted";
                 if (discord == null) return "No Discord webhook set";
-                if (calibrating) return "Setting up the Death Recap button";
-                if (armed != null) return "Waiting for your Death Recap click";
+                if (armed != null) return "Watching your death screen for the Death Summary";
                 return "Watching for deaths";
             }
         }
@@ -235,7 +253,7 @@ namespace DeathRecapPoster
 
         static DiscordClient MakeClient(Settings s)
         {
-            return DiscordClient.LooksLikeWebhook(s.WebhookUrl) ? new DiscordClient(s.WebhookUrl, s.Username) : null;
+            return DiscordClient.LooksLikeWebhook(s.WebhookUrl) ? new DiscordClient(s.WebhookUrl, s.PostName(), s.PostAvatar()) : null;
         }
 
         static bool SamePath(string a, string b)
@@ -248,7 +266,7 @@ namespace DeathRecapPoster
         {
             settings = s;
             discord = MakeClient(s);
-            LastError = null;
+            postError = watchError = logError = null;
             pollTimer.Interval = Math.Max(50, s.PollIntervalMs);
             if (armed != null && !CaptureReady) Disarm("screenshots are off");
             else if (armed != null && !settings.IsMine(armed.Character)) Disarm(armed.Character + " isn't one of your characters any more");
@@ -351,12 +369,13 @@ namespace DeathRecapPoster
             priming = false;
             if (result.Error != null)
             {
-                LastError = "Couldn't read the game log: " + result.Error.Message;
-                AppLog.Write(LastError);
+                logError = "Couldn't read the game log: " + result.Error.Message;
+                AppLog.Write(logError);
                 lastDetectMs = clock.ElapsedMilliseconds;
                 RaiseStatus();
                 return;
             }
+            logError = null;
             state = result.State;
             bool changed = settings.Learn(result.Seen);
             if (result.HistoryRead)
@@ -419,7 +438,7 @@ namespace DeathRecapPoster
             if (disposed || !started) return;
             if (armed != null && clock.ElapsedMilliseconds - armed.ArmedAtMs > settings.ArmTimeoutS * 1000L)
             {
-                Disarm("no Death Recap click in time");
+                Disarm("no Death Summary in time", true);
             }
             if (tailer == null)
             {
@@ -453,14 +472,14 @@ namespace DeathRecapPoster
                 SessionDeaths = 0;
                 sessionId++;
                 ForgetArea();
-                if (armed != null) Disarm("the game started again");
+                if (armed != null) Disarm("the game started again", true);
                 RaiseStatus();
                 return;
             }
             if (ev is AreaChange)
             {
                 ForgetArea();
-                if (armed != null) Disarm("left the death screen");
+                if (armed != null) Disarm("left the death screen", true);
                 return;
             }
             var seen = ev as PlayerSeen;
@@ -520,7 +539,7 @@ namespace DeathRecapPoster
                 SessionDeaths--;
                 RaiseStatus();
             }
-            bool posted = d.MessageId != null || d.PostPending || d.RecapMessageId != null;
+            bool posted = d.MessageId != null || d.PostPending || d.RecapMessageId != null || d.RecapPending;
             d.Status = posted ? "Removing from Discord: another player" : "Other player, not posted";
             RaiseDeathChanged(d);
             worker.Submit(() => DeletePost(d));
@@ -584,8 +603,9 @@ namespace DeathRecapPoster
             {
                 if (!d.Retracted)
                 {
-                    // You said it's yours while it was being deleted: post it again.
-                    if (removed && d.MessageId == null && !d.PostPending) SubmitPost(d);
+                    // You said it's yours while it was being deleted: post it again (as text, even
+                    // with text posts off: it was on Discord, and its screenshot may be gone).
+                    if (removed && d.MessageId == null && !d.PostPending) SubmitPost(d, true);
                     RaiseDeathChanged(d);
                     return;
                 }
@@ -696,8 +716,12 @@ namespace DeathRecapPoster
             CountDeath(d);
             AppLog.Write(d.Character + " died in " + GameState.Where(d) + " (death " + d.Number + " this session).");
             SubmitPost(d);
-            AddDeath(d);
             if (CaptureReady && ShouldWatch(d)) Arm(d);
+            if (d.TextHeld && armed == d) d.Status = WaitingStatus;
+            // Text posts are off, but this death's Death Summary can't be watched for (another
+            // death is watched, or the mouse can't be): posted as text, so it still gets to Discord.
+            else if (d.TextHeld && settings.CaptureOnRecapClick) PostHeldText(d);
+            AddDeath(d);
             RaiseStatus();
         }
 
@@ -710,14 +734,22 @@ namespace DeathRecapPoster
 
         void SubmitPost(Death d)
         {
+            SubmitPost(d, false);
+        }
+
+        /// <summary>Queues d's text post. held: posted although text posts are off (see PostHeldText).</summary>
+        void SubmitPost(Death d, bool held)
+        {
             DiscordClient client = discord;
+            d.TextHeld = false;
             if (paused)
             {
                 d.Status = "Not posted (paused)";
             }
-            else if (!settings.PostTextOnDeath)
+            else if (!settings.PostTextOnDeath && !held)
             {
                 d.Status = "Text posts are off";
+                d.TextHeld = true;
             }
             else if (client == null)
             {
@@ -734,7 +766,19 @@ namespace DeathRecapPoster
         }
 
         /// <summary>
-        /// Whether d's Death Recap click should be watched for, replacing the death watched now.
+        /// With text posts off, a death is posted with its Death Summary screenshot. When there's
+        /// none (you resurrected or moved on without opening it), it's posted as text now, so the
+        /// death still gets to Discord.
+        /// </summary>
+        void PostHeldText(Death d)
+        {
+            if (!d.TextHeld || d.Shots > 0 || d.Retracted || d.Owner != DeathOwner.Mine || d.Earlier || paused) return;
+            SubmitPost(d, true);
+            RaiseDeathChanged(d);
+        }
+
+        /// <summary>
+        /// Whether d's Death Summary should be watched for, replacing the death watched now.
         /// Another character's death doesn't replace yours, unless the watched one was only added
         /// automatically (it could be a party member) and d is surely yours.
         /// </summary>
@@ -759,7 +803,8 @@ namespace DeathRecapPoster
         public void Retry(Death d)
         {
             DiscordClient client = discord;
-            if (d.Owner != DeathOwner.Mine || d.Earlier || client == null || d.MessageId != null || d.PostPending) return;
+            // Not while its Death Summary is being posted: that message carries the death too.
+            if (d.Owner != DeathOwner.Mine || d.Earlier || client == null || d.MessageId != null || d.PostPending || d.RecapPending) return;
             d.Status = "Posting...";
             d.Failed = false;
             d.PostPending = true;
@@ -769,8 +814,9 @@ namespace DeathRecapPoster
         }
 
         /// <summary>
-        /// You say the character is yours (from the deaths list). heldBack, a death of it that
-        /// wasn't posted, is posted now.
+        /// You say the character is yours (from the deaths list). heldBack, the death of it you
+        /// picked, is posted now if it wasn't: as text, even with text posts off (it isn't watched
+        /// for its Death Summary, so there's no other way it would get to Discord).
         /// </summary>
         public void MakeMine(string name, Death heldBack)
         {
@@ -781,20 +827,21 @@ namespace DeathRecapPoster
             // Its deaths taken back as someone else's come back: kept if not deleted yet, else posted again.
             foreach (Death d in new List<Death>(Deaths))
             {
-                if (d.Retracted && !d.Earlier && SameName(d.Character, name)) Restore(d);
+                if (d.Retracted && !d.Earlier && SameName(d.Character, name)) Restore(d, d == heldBack);
             }
             if (heldBack != null && !heldBack.Retracted && heldBack.Owner != DeathOwner.Mine && !heldBack.Earlier && SameName(heldBack.Character, name))
             {
                 heldBack.Owner = DeathOwner.Mine;
                 heldBack.Failed = false;
                 CountDeath(heldBack);
-                SubmitPost(heldBack);
+                SubmitPost(heldBack, true);
                 RaiseDeathChanged(heldBack);
             }
             RaiseStatus();
         }
 
-        void Restore(Death d)
+        /// <summary>A death taken back as someone else's is yours after all. picked: the one you picked in the list.</summary>
+        void Restore(Death d, bool picked)
         {
             d.Owner = DeathOwner.Mine;
             d.Retracted = false;
@@ -802,7 +849,16 @@ namespace DeathRecapPoster
             if (d.Number > 0 && d.Session == sessionId) SessionDeaths++;
             if (d.MessageId != null || d.RecapMessageId != null) d.Status = "Posted";
             else if (d.PostPending) d.Status = "Posting...";
-            else SubmitPost(d);
+            else if (d.RecapPending) d.Status = "Adding the Death Summary...";  // that message carries the death
+            // Its messages were deleted, or you asked for it: posted as text, as text posts are off or not.
+            else if (picked || d.WasOnDiscord) SubmitPost(d, true);
+            else
+            {
+                // Never on Discord: the usual rules. It can't be watched for its Death Summary any more,
+                // so with screenshots on, a death held back for it is posted as text (as in OnDeath).
+                SubmitPost(d);
+                if (d.TextHeld && settings.CaptureOnRecapClick) SubmitPost(d, true);
+            }
             RaiseDeathChanged(d);
         }
 
@@ -813,17 +869,18 @@ namespace DeathRecapPoster
             ForgetOthers();
         }
 
-        // --- Death Recap click and capture ------------------------------------------
+        // --- the death screen: clicks and screenshots ---------------------------------
 
         void Arm(Death d)
         {
-            if (armed != null) Disarm("new death");
+            if (armed != null) Disarm("new death", true);
             if (!hook.Install())
             {
-                LastError = "Couldn't watch for the Death Recap click.";
+                watchError = WatchFailed;
                 RaiseStatus();
                 return;
             }
+            if (watchError == WatchFailed) watchError = null;
             d.ArmedAtMs = clock.ElapsedMilliseconds;
             armed = d;
             RaiseStatus();
@@ -831,13 +888,33 @@ namespace DeathRecapPoster
 
         public void Disarm(string why)
         {
+            Disarm(why, false);
+        }
+
+        /// <summary>
+        /// Stops watching the death screen. movedOn: you resurrected or left the death screen
+        /// without opening the Death Summary, so a death held back for it is posted as text now.
+        /// </summary>
+        void Disarm(string why, bool movedOn)
+        {
+            Death d = armed;
             bool was = armed != null || pending != null || hook.Installed;
             armed = null;
             pending = null;
+            captureId++;
             captureTimer.Stop();
             hook.Uninstall();
             if (!was) return;
-            AppLog.Write("Stopped watching for the Death Recap click (" + why + ").");
+            AppLog.Write("Stopped watching the death screen (" + why + ").");
+            if (d != null)
+            {
+                if (movedOn) PostHeldText(d);
+                if (d.Status == WaitingStatus)
+                {
+                    d.Status = "Text posts are off";
+                    RaiseDeathChanged(d);
+                }
+            }
             RaiseStatus();
         }
 
@@ -849,8 +926,9 @@ namespace DeathRecapPoster
         }
 
         /// <summary>
-        /// A left click somewhere on screen while armed, reported at the release.
-        /// foregroundAtPress is the window that was in front when the button went down.
+        /// A left click somewhere on screen while watching, reported at the release.
+        /// foregroundAtPress is the window that was in front when the button went down. Each of
+        /// your clicks in the game gets one screenshot a moment later, which tells what it did.
         /// </summary>
         public void OnClick(int x, int y, bool injected, IntPtr foregroundAtPress)
         {
@@ -861,57 +939,151 @@ namespace DeathRecapPoster
                 AppLog.Write("Ignored a software-generated click.");
                 return;
             }
+            // Only clicks in the game while it's in front. Not the click that brings it to the
+            // front: the game may not be showing again yet when the screenshot is taken.
             IntPtr hwnd = FindGameWindow();
-            if (hwnd == IntPtr.Zero || !IsForeground(hwnd)) return;
-            Rectangle area = ClientRect(hwnd);
-            if (!Frac.Contains(settings.ButtonRect, area, x, y))
-            {
-                // A click elsewhere in the game (Resurrect, for example) means you've moved on. Not
-                // counted: the click that brings the game to the front, and clicks during the death
-                // animation, before the death screen can be there.
-                bool inGame = area.Contains(x, y) && foregroundAtPress == hwnd;
-                if (inGame && clock.ElapsedMilliseconds - d.ArmedAtMs >= ClickElsewhereGraceMs) Disarm("clicked elsewhere in the game");
-                return;
-            }
+            if (hwnd == IntPtr.Zero || !IsForeground(hwnd) || foregroundAtPress != hwnd) return;
+            Rectangle client = ClientRect(hwnd);
+            if (!client.Contains(x, y)) return;
             pending = d;
+            pendingClickMs = clock.ElapsedMilliseconds;
+            pendingClickAt = new Point(x - client.X, y - client.Y);
+            pendingWindow = client.Size;
             captureTimer.Interval = Math.Max(1, settings.CaptureDelayMs);
             captureTimer.Start();
         }
 
-        public void CaptureNow()
+        /// <summary>
+        /// The wait after a click is over: one screenshot of the game window, taken and checked
+        /// on a pool thread. Clicks are ignored until it's known what it shows.
+        /// </summary>
+        void CaptureDue()
         {
             captureTimer.Stop();
             Death d = pending;
-            pending = null;
             if (d == null || disposed) return;
             IntPtr hwnd = FindGameWindow();
             if (hwnd == IntPtr.Zero || !IsForeground(hwnd))
             {
+                pending = null;
                 AppLog.Write("Skipped the screenshot: the game wasn't the active window any more.");
                 return;
             }
-            Rectangle gameArea = ClientRect(hwnd);
-            Rectangle region = Frac.Valid(settings.CaptureRect) ? Frac.ToScreen(settings.CaptureRect, gameArea) : gameArea;
-            Bitmap bmp;
-            try
+            Rectangle client = ClientRect(hwnd);
+            int id = ++captureId;
+            long clickMs = pendingClickMs;
+            Point clickAt = pendingClickAt;
+            Size window = pendingWindow;
+            int maxWidth = settings.MaxImageWidth;
+            Func<Rectangle, int, Bitmap> capture = CaptureScreen;
+            ThreadPool.QueueUserWorkItem(delegate
             {
-                bmp = CaptureScreen(region, settings.MaxImageWidth);
+                DeathScreenShot shot = null;
+                Exception error = null;
+                try
+                {
+                    shot = DeathScreen.Take(capture, client, maxWidth, false);
+                }
+                catch (Exception e)
+                {
+                    error = e;
+                }
+                if (!OnUi(() => Checked(id, d, clickMs, clickAt, window, shot, error)) && shot != null) shot.Dispose();
+            });
+        }
+
+        /// <summary>
+        /// What the screenshot after a click showed (back on the UI thread). The Death Summary is
+        /// posted; YOU HAVE DIED means the click was something else, so the watching goes on; neither
+        /// means you resurrected, so it stops. When it can't tell (a text partly covered, a blank
+        /// screenshot), nothing is concluded and the watching goes on; but screenshots that keep
+        /// coming out blank end it, as the Death Summary can't be seen. clickAt: where the click
+        /// was in the game window, which had size window.
+        /// </summary>
+        void Checked(int id, Death d, long clickMs, Point clickAt, Size window, DeathScreenShot shot, Exception error)
+        {
+            if (disposed || id != captureId || d != armed || pending != d)
+            {
+                // The watching stopped (or started over) meanwhile.
+                if (shot != null) shot.Dispose();
+                return;
             }
-            catch (Exception e)
+            pending = null;
+            if (error != null)
             {
-                LastError = "Screenshot failed: " + e.Message;
-                AppLog.Write(LastError);
+                watchError = ScreenshotFailed + error.Message;
+                AppLog.Write(watchError);
                 RaiseStatus();
                 return;
             }
-            d.Shots++;
-            AppLog.Write("Screenshot taken (" + bmp.Width + "x" + bmp.Height + ").");
-            DiscordClient client = discord;
-            string saveDir = settings.SaveDir;
-            d.Status = "Adding the Death Recap...";
-            RaiseDeathChanged(d);
-            worker.Submit(() => PostScreenshot(client, d, bmp, saveDir));
-            if (d == armed && d.Shots >= MaxShots) Disarm("screenshot taken");
+            AppLog.Write("Screenshot after a click: " + shot.Describe() + ".");
+            if (shot.Blank)
+            {
+                shot.Dispose();
+                d.BlankShots++;
+                // Once could be a black frame of the game. Twice in a row, it's how screenshots come
+                // out (the game in exclusive fullscreen?): the Death Summary can't be seen, so the
+                // watching stops as if you resurrected, and a death held back for it is posted as text.
+                if (d.BlankShots < 2)
+                {
+                    AppLog.Write("The screenshot is blank (a black frame of the game?). Still watching.");
+                    return;
+                }
+                watchError = BlankProblem;
+                Disarm("screenshots come out blank, so the Death Summary can't be seen", true);
+                return;
+            }
+            d.BlankShots = 0;
+            if (watchError != null)
+            {
+                watchError = null;  // the mouse is watched and screenshots work
+                RaiseStatus();
+            }
+            if (shot.View == DeathView.Summary)
+            {
+                Bitmap bmp = shot.Image;
+                shot.Image = null;
+                shot.Dispose();
+                d.DeathScreenSeen = true;
+                d.Shots++;
+                AppLog.Write("Death Summary screenshot taken (" + bmp.Width + "x" + bmp.Height + ").");
+                DiscordClient client = discord;
+                string saveDir = settings.SaveDir;
+                d.Status = "Adding the Death Summary...";
+                d.RecapPending = true;
+                RaiseDeathChanged(d);
+                worker.Submit(() => PostScreenshot(client, d, bmp, saveDir));
+                Disarm("Death Summary screenshot taken");
+                return;
+            }
+            shot.Dispose();
+            if (shot.View == DeathView.YouHaveDied)
+            {
+                d.DeathScreenSeen = true;
+                AppLog.Write("Still on the death screen: that click wasn't on the Death Summary button. Still watching.");
+                return;
+            }
+            if (shot.View == DeathView.Unclear)
+            {
+                AppLog.Write("Can't tell what the screenshot shows (something over the text?). Still watching.");
+                return;
+            }
+            if (!d.DeathScreenSeen && clickMs - d.ArmedAtMs < DeathAnimationMs)
+            {
+                AppLog.Write("The death screen isn't up yet (death animation). Still watching.");
+                return;
+            }
+            if (DeathScreen.OnVisibilityBox(clickAt, window))
+            {
+                AppLog.Write("That click was on the game's Death Screen Visibility box, which hides the death screen while you're dead. Still watching.");
+                return;
+            }
+            if (d.Status == "Posted")
+            {
+                d.Status = ResurrectedStatus;
+                RaiseDeathChanged(d);
+            }
+            Disarm("you resurrected", true);
         }
 
         // --- posting (on the posting thread) -----------------------------------------
@@ -926,13 +1098,14 @@ namespace DeathRecapPoster
             try
             {
                 d.MessageId = client.Send(Embeds.DeathMessage(d), null);
+                d.WasOnDiscord = true;
                 d.PostPending = false;
                 AppLog.Write("Posted " + d.Character + "'s death.");
                 OnUi(() =>
                 {
                     if (d.Status == "Posting...") d.Status = "Posted";
                     d.Failed = false;
-                    LastError = null;
+                    postError = null;
                     RaiseDeathChanged(d);
                     RaiseStatus();
                 });
@@ -946,7 +1119,7 @@ namespace DeathRecapPoster
                 {
                     d.Status = "Failed: " + msg;
                     d.Failed = true;
-                    LastError = msg;
+                    postError = msg;
                     RaiseDeathChanged(d);
                     RaiseStatus();
                     RaiseNotify("Couldn't post " + d.Character + "'s death to Discord: " + msg, true);
@@ -959,12 +1132,38 @@ namespace DeathRecapPoster
             if (d.Retracted)
             {
                 bmp.Dispose();
+                OnUi(() =>
+                {
+                    d.RecapPending = false;
+                    // Said to be yours again meanwhile: the picture is gone, so it's posted as text.
+                    if (!d.Retracted && d.Owner == DeathOwner.Mine && d.MessageId == null && d.RecapMessageId == null && !d.PostPending)
+                    {
+                        SubmitPost(d, true);
+                        RaiseDeathChanged(d);
+                    }
+                });
                 return;
             }
             byte[] png;
             try
             {
                 png = ScreenCapture.Png(bmp);
+            }
+            catch (Exception e)
+            {
+                string msg = e.Message;
+                AppLog.Write("Couldn't prepare the Death Summary picture: " + msg);
+                OnUi(() =>
+                {
+                    d.RecapPending = false;
+                    d.Status = "Death Summary failed: " + msg;
+                    d.Failed = true;  // "Post it again" posts it as text, if it has no message yet
+                    postError = msg;
+                    RaiseDeathChanged(d);
+                    RaiseStatus();
+                    RaiseNotify("Couldn't post the Death Summary to Discord: " + msg, true);
+                });
+                return;
             }
             finally
             {
@@ -975,7 +1174,8 @@ namespace DeathRecapPoster
             {
                 OnUi(() =>
                 {
-                    d.Status = "Death Recap not posted: no Discord webhook";
+                    d.RecapPending = false;
+                    d.Status = "Death Summary not posted: no Discord webhook";
                     RaiseDeathChanged(d);
                 });
                 return;
@@ -986,44 +1186,54 @@ namespace DeathRecapPoster
                 try
                 {
                     client.Edit(id, Embeds.ScreenshotEdit(d), png);
-                    AppLog.Write("Added the Death Recap to the death message.");
+                    AppLog.Write("Added the Death Summary to the death message.");
                     OnUi(() =>
                     {
-                        d.Status = "Posted with the Death Recap";
+                        d.RecapPending = false;
+                        d.Status = "Posted with the Death Summary";
                         d.Failed = false;
+                        postError = null;
                         RaiseDeathChanged(d);
+                        RaiseStatus();
                     });
                     return;
                 }
                 catch (Exception e)
                 {
-                    AppLog.Write("Couldn't edit the death message (" + e.Message + "); posting the Death Recap separately.");
+                    AppLog.Write("Couldn't edit the death message (" + e.Message + "); posting the Death Summary separately.");
                 }
             }
             try
             {
                 d.RecapBy = client;
                 d.RecapMessageId = client.Send(Embeds.ScreenshotMessage(d), png);
-                AppLog.Write("Posted the Death Recap.");
+                d.WasOnDiscord = true;
+                AppLog.Write("Posted the Death Summary.");
+                // Without a text message (text posts are off), this is the death's only message.
+                bool separate = id != null;
                 OnUi(() =>
                 {
-                    d.Status = "Posted, Death Recap in a separate message";
+                    d.RecapPending = false;
+                    d.Status = separate ? "Posted, Death Summary in a separate message" : "Posted with the Death Summary";
                     d.Failed = false;
+                    postError = null;
                     RaiseDeathChanged(d);
+                    RaiseStatus();
                 });
             }
             catch (Exception e)
             {
                 string msg = e.Message;
-                AppLog.Write("Couldn't post the Death Recap: " + msg);
+                AppLog.Write("Couldn't post the Death Summary: " + msg);
                 OnUi(() =>
                 {
-                    d.Status = "Death Recap failed: " + msg;
+                    d.RecapPending = false;
+                    d.Status = "Death Summary failed: " + msg;
                     d.Failed = true;
-                    LastError = msg;
+                    postError = msg;
                     RaiseDeathChanged(d);
                     RaiseStatus();
-                    RaiseNotify("Couldn't post the Death Recap to Discord: " + msg, true);
+                    RaiseNotify("Couldn't post the Death Summary to Discord: " + msg, true);
                 });
             }
         }
@@ -1046,16 +1256,22 @@ namespace DeathRecapPoster
 
         // --- events ------------------------------------------------------------------
 
-        void OnUi(Action a)
+        /// <summary>Runs a on the UI thread later. False if it can't (shutting down).</summary>
+        bool OnUi(Action a)
         {
             try
             {
-                if (!disposed || ui.IsHandleCreated) ui.BeginInvoke(a);
+                if (!disposed || ui.IsHandleCreated)
+                {
+                    ui.BeginInvoke(a);
+                    return true;
+                }
             }
             catch (InvalidOperationException)
             {
                 // the window is gone (shutting down)
             }
+            return false;
         }
 
         void RaiseStatus()

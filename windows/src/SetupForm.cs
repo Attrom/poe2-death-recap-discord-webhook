@@ -22,14 +22,15 @@ namespace DeathRecapPoster
             StartPosition = FormStartPosition.CenterScreen;
             Size = new Size(Ui.Scale(this, 820), Ui.Scale(this, 700));
             MinimumSize = new Size(Ui.Scale(this, 600), Ui.Scale(this, 480));
+            Ui.FitToScreen(this);
 
             var intro = new Label();
             intro.AutoSize = true;
             intro.MaximumSize = new Size(Ui.Scale(this, 760), 0);
             intro.Padding = new Padding(14, 12, 14, 4);
             intro.Dock = DockStyle.Top;
-            intro.Text = AppInfo.Name + " posts your Path of Exile 2 deaths to a Discord channel. After a death, " +
-                "clicking the game's Death Recap button adds a screenshot of the recap to the post.\n" +
+            intro.Text = AppInfo.Name + " posts your Path of Exile 2 deaths to a Discord channel. After a death, click the game's " +
+                "Death Summary button and a screenshot of it is added to the post (from Path of Exile 2 1.0, December 11).\n" +
                 (install
                     ? "It installs for your Windows user only (no admin rights needed) and runs in the tray. You can remove it in Settings > Apps."
                     : "Fill in the settings to start.");
