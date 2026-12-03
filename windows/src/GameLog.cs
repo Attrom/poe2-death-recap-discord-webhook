@@ -31,7 +31,8 @@ namespace DeathRecapPoster
         public long ArmedAtMs;
         public int Shots;
         public bool DeathScreenSeen;       // a screenshot after a click showed the death screen (UI thread only)
-        public bool TextHeld;              // text posts are off: posted with its Death Summary, or as text if you resurrect without it (UI thread only)
+        public bool TextHeld;              // not posted yet: posted with its Death Summary, or as text if you resurrect without it (UI thread only)
+        public bool Resurrected;           // you resurrected without opening the Death Summary (UI thread only)
         public int BlankShots;             // screenshots after a click in a row that came out blank (UI thread only)
         public bool RecapPending;          // its Death Summary screenshot is queued or being posted (UI thread only)
         public bool JustAdded;             // the first death seen of this name
@@ -228,6 +229,26 @@ namespace DeathRecapPoster
             return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1 << 16);
         }
 
+        public const int HeadBytes = 512;
+
+        /// <summary>
+        /// A fingerprint of the file's first HeadBytes ("" while it's shorter). They don't change
+        /// while the file only grows, so another value means it was replaced.
+        /// </summary>
+        public static string Head(string path)
+        {
+            using (FileStream fs = OpenShared(path))
+            {
+                if (fs.Length < HeadBytes) return "";
+                byte[] data = ReadUpTo(fs, HeadBytes);
+                if (data.Length < HeadBytes) return "";
+                using (var sha = System.Security.Cryptography.SHA1.Create())
+                {
+                    return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "");
+                }
+            }
+        }
+
         public static byte[] ReadUpTo(Stream s, int count)
         {
             var buf = new byte[Math.Max(0, count)];
@@ -293,6 +314,12 @@ namespace DeathRecapPoster
         public long Position
         {
             get { return pos; }
+        }
+
+        /// <summary>Where the lines returned so far end (a line read only in part isn't counted).</summary>
+        public long LinesEnd
+        {
+            get { return pos < 0 ? pos : pos - partial.Length; }
         }
 
         public void StartAt(long offset)
@@ -384,7 +411,8 @@ namespace DeathRecapPoster
         public DateTime LastSeen;
         public bool OtherPlayer;  // joined or left your area
         public bool Rewarded;     // got a quest reward, so it's yours
-        // Names that died in the same area as this one, with no loading screen between.
+        // Names that died in the same area as this one, or there before it got a quest reward,
+        // with no loading screen between.
         public readonly HashSet<string> DiedNear = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         public string Describe()
@@ -403,14 +431,28 @@ namespace DeathRecapPoster
         /// <summary>Characters in the last maxBytes of the log, most recently seen first.</summary>
         public static List<SeenCharacter> Scan(string path, long maxBytes)
         {
+            return Scan(path, maxBytes, -1);
+        }
+
+        /// <summary>The same, from offset from on if that's further back (-1: not used).</summary>
+        public static List<SeenCharacter> Scan(string path, long maxBytes, long from)
+        {
             var map = new Dictionary<string, SeenCharacter>(StringComparer.OrdinalIgnoreCase);
             using (FileStream fs = LogFiles.OpenShared(path))
             {
                 long start = Math.Max(0, fs.Length - maxBytes);
+                if (from >= 0 && from < start) start = from;
+                // A line cut in half is skipped; one that starts right there isn't cut.
+                bool cut = false;
+                if (start > 0)
+                {
+                    fs.Seek(start - 1, SeekOrigin.Begin);
+                    cut = fs.ReadByte() != '\n';
+                }
                 fs.Seek(start, SeekOrigin.Begin);
                 using (var reader = new StreamReader(fs, new UTF8Encoding(false, false), false, 1 << 16))
                 {
-                    if (start > 0) reader.ReadLine();
+                    if (cut) reader.ReadLine();
                     var state = new GameState();
                     var diedHere = new List<string>();
                     string line;
@@ -459,7 +501,17 @@ namespace DeathRecapPoster
                             continue;
                         }
                         var reward = ev as Reward;
-                        if (reward != null) Get(map, reward.Name).Rewarded = true;
+                        if (reward != null)
+                        {
+                            SeenCharacter rc = Get(map, reward.Name);
+                            rc.Rewarded = true;
+                            // As the app does when it runs (Engine.OthersDiedHere): the names that died
+                            // in this area before it got its reward aren't it.
+                            foreach (string n in diedHere)
+                            {
+                                if (!string.Equals(n, reward.Name, StringComparison.OrdinalIgnoreCase)) rc.DiedNear.Add(n);
+                            }
+                        }
                     }
                 }
             }
@@ -486,15 +538,11 @@ namespace DeathRecapPoster
         /// <summary>The game's logs\Client.txt: from the running game, else the newest known install.</summary>
         public static string Detect(Settings s)
         {
-            IntPtr hwnd = GameWindow.Find(s);
-            if (hwnd != IntPtr.Zero)
+            // Every game window: Path of Exile 1's on top doesn't hide Path of Exile 2's.
+            foreach (IntPtr hwnd in GameWindow.FindAll(s))
             {
-                string exe = GameWindow.ProcessExe(hwnd);
-                if (!string.IsNullOrEmpty(exe))
-                {
-                    string p = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(exe), "logs", "Client.txt");
-                    if (File.Exists(p)) return p;
-                }
+                string p = OfRunningGame(s, GameWindow.Title(hwnd), GameWindow.ProcessExe(hwnd));
+                if (p != null) return p;
             }
             var candidates = new List<string>();
             var programFiles = new[]
@@ -554,6 +602,57 @@ namespace DeathRecapPoster
                 }
             }
             return best;
+        }
+
+        /// <summary>
+        /// The log of the game window found (title, exe): OfGame(exe) if the window is Path of
+        /// Exile 2's (see IsPoe2); else null.
+        /// </summary>
+        public static string OfRunningGame(Settings s, string title, string exe)
+        {
+            return IsPoe2(s, title, exe) ? OfGame(exe) : null;
+        }
+
+        /// <summary>
+        /// Whether a game window is Path of Exile 2's. Path of Exile 1's has the same class and
+        /// writes the same lines to its own log, where its deaths would be taken for yours. Path
+        /// of Exile 2's window is titled "Path of Exile 2" (1's: "Path of Exile"). Also counted:
+        /// a window with the title set in the settings (the window looked for is that one), and
+        /// an exe in a "Path of Exile 2" folder (as both installs have it), if the title says
+        /// something else or can't be read.
+        /// </summary>
+        public static bool IsPoe2(Settings s, string title, string exe)
+        {
+            if (!string.IsNullOrEmpty(title))
+            {
+                if (title.StartsWith("Path of Exile 2", StringComparison.OrdinalIgnoreCase)) return true;
+                if (!string.IsNullOrEmpty(s.WindowTitle) && string.Equals(title, s.WindowTitle, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            if (string.IsNullOrEmpty(exe)) return false;
+            try
+            {
+                string folder = System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(exe));
+                return folder != null && folder.IndexOf("Path of Exile 2", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>The logs\Client.txt next to the game's exe, if it's there; else null.</summary>
+        public static string OfGame(string exe)
+        {
+            if (string.IsNullOrEmpty(exe)) return null;
+            try
+            {
+                string p = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(exe), "logs", "Client.txt");
+                return File.Exists(p) ? p : null;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
         /// <summary>The roots (C:\ and so on) of the PC's own drives: not network, CD/DVD or RAM drives.</summary>

@@ -11,6 +11,7 @@ namespace DeathRecapPoster
         readonly bool install;
         readonly SettingsPanel panel;
         readonly Button ok;
+        readonly DiscordLinker linker;
 
         public SetupForm(Settings settings, bool install)
         {
@@ -20,23 +21,22 @@ namespace DeathRecapPoster
             Font = Ui.Base;
             Icon = AppIcon.Create(32);
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(Ui.Scale(this, 820), Ui.Scale(this, 700));
-            MinimumSize = new Size(Ui.Scale(this, 600), Ui.Scale(this, 480));
+            Size = new Size(Ui.Scale(this, 820), Ui.Scale(this, 540));
+            MinimumSize = new Size(Ui.Scale(this, 600), Ui.Scale(this, 420));
             Ui.FitToScreen(this);
-
-            var intro = new Label();
-            intro.AutoSize = true;
-            intro.MaximumSize = new Size(Ui.Scale(this, 760), 0);
-            intro.Padding = new Padding(14, 12, 14, 4);
-            intro.Dock = DockStyle.Top;
-            intro.Text = AppInfo.Name + " posts your Path of Exile 2 deaths to a Discord channel. After a death, click the game's " +
-                "Death Summary button and a screenshot of it is added to the post (from Path of Exile 2 1.0, December 11).\n" +
-                (install
-                    ? "It installs for your Windows user only (no admin rights needed) and runs in the tray. You can remove it in Settings > Apps."
-                    : "Fill in the settings to start.");
 
             panel = new SettingsPanel(true);
             panel.Dock = DockStyle.Fill;
+
+            // A Discord account linked here is saved with the other settings.
+            linker = new DiscordLinker(settings, OnUi);
+            linker.Updated = (message, problem) =>
+            {
+                panel.ShowDiscord(settings);
+                panel.ShowLinking(linker.Linking, problem ? message : null);
+            };
+            panel.LinkClicked += delegate { linker.Click(); };
+            FormClosed += delegate { linker.Dispose(); };
 
             var buttons = new FlowLayoutPanel();
             buttons.Dock = DockStyle.Bottom;
@@ -57,13 +57,30 @@ namespace DeathRecapPoster
 
             Controls.Add(panel);
             Controls.Add(buttons);
-            Controls.Add(intro);
 
             panel.LoadFrom(settings, true);
         }
 
+        void OnUi(Action a)
+        {
+            try
+            {
+                if (!IsDisposed) BeginInvoke(a);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+        }
+
         void Finish()
         {
+            if (linker.Linking)
+            {
+                // Closing now would stop the sign-in, and the account wouldn't be linked.
+                MessageBox.Show(this, "Your Discord account isn't linked yet: click Authorize in your browser, or click Cancel linking to go on without it.",
+                    AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             string problem = panel.Problem(true);
             if (problem != null)
             {

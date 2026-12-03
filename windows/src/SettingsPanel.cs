@@ -91,30 +91,36 @@ namespace DeathRecapPoster
     internal sealed class SettingsPanel : UserControl
     {
         public event EventHandler Changed;
+        /// <summary>The Discord account button: link, cancel linking, or unlink (the window does it).</summary>
+        public event EventHandler LinkClicked;
 
         readonly bool setupMode;
         readonly TextBox webhook = new TextBox();
         readonly CheckBox showWebhook;
         readonly Button testButton;
         readonly Label testResult;
-        readonly TextBox username = new TextBox();
+        readonly Button linkButton;
         readonly Label discordInfo;
-        string linkedId = "", linkedName = "";  // the linked Discord account, as last shown
-        readonly Label characterInfo;
-        readonly CheckBox postText;
-        readonly CheckBox capture;
+        string linkedId = "", linkedName = "", linkedAvatar = "";  // the linked Discord account, as last shown
+        bool linking;                   // a Discord sign-in is running
+        string linkProblem;             // why the last one failed, or null
+        readonly Label characterInfo;   // the Settings tab only: setup lists no characters
         readonly CheckBox autostart;
         readonly TextBox logPath = new TextBox();
         readonly Button browseLog;
+        readonly Label logHint;
+        const string LogHint = "The game's logs\\Client.txt. Found automatically; change it only if it's wrong.";
         readonly TextBox saveDir = new TextBox();
         readonly Button browseSave;
         bool loading;
+        string loadedLog = "";          // the game log as the app last set the box (to tell whether you edited it)
         int scanGeneration;
         Settings known;                 // what the app knows about characters
         List<SeenCharacter> scanned;    // what the game log says
         string scanNote;                // reading, not found, or an error
         string scanTyped;               // the game log box when the log was last read
         string runningTyped;            // the game log box for the scan that is running, or null
+        internal static Func<string> DetectLog = () => LogLocator.Detect(new Settings());  // tests swap it
 
         public SettingsPanel(bool setupMode)
         {
@@ -147,40 +153,33 @@ namespace DeathRecapPoster
             testResult.Margin = new Padding(6, 8, 3, 3);
             AddRow(grid, "", Ui.Row(testButton, testResult), null);
             AddRow(grid, "", Ui.Hint("In Discord: channel settings > Integrations > Webhooks > New Webhook > Copy Webhook URL. Anyone who has the URL can post to that channel, so keep it private.", wide), null);
-            username.Dock = DockStyle.Fill;
-            username.Margin = new Padding(3, 4, 3, 3);
-            var optional = Ui.Hint("optional", 200);
-            optional.Margin = new Padding(3, 7, 3, 3);
-            AddRow(grid, "Name in Discord", username, optional);
+
+            // Discord account: posts have its name and picture, else the webhook's own.
+            linkButton = Ui.Button("Link your Discord account...");
+            linkButton.Click += delegate
+            {
+                var h = LinkClicked;
+                if (h != null) h(this, EventArgs.Empty);
+            };
+            linkButton.Visible = DiscordLogin.Offered;
+            AddRow(grid, "Discord account", linkButton, null);
             discordInfo = Ui.Hint("", wide);
-            discordInfo.Margin = new Padding(3, 0, 3, 6);
+            discordInfo.Margin = new Padding(3, 2, 3, 6);
             AddRow(grid, "", discordInfo, null);
-            username.TextChanged += delegate { ShowPostName(); };
 
             // Characters: found in the game log, there's nothing to pick.
-            characterInfo = Ui.Hint("", wide);
-            characterInfo.ForeColor = SystemColors.ControlText;
-            characterInfo.Margin = new Padding(3, 7, 3, 3);
-            AddRow(grid, "Characters", characterInfo, null);
-            AddRow(grid, "", Ui.Hint("Found in the game log, so there's nothing to pick: the deaths of all your characters are posted, old and new ones. " +
-                "Players who join or leave your area, or die there after you, are other players and never posted." +
-                (setupMode ? "" : " If the app gets one wrong, right-click its death in the Deaths list."), wide), null);
+            if (!setupMode)
+            {
+                characterInfo = Ui.Hint("", wide);
+                characterInfo.ForeColor = SystemColors.ControlText;
+                characterInfo.Margin = new Padding(3, 7, 3, 3);
+                AddRow(grid, "Characters", characterInfo, null);
+                AddRow(grid, "", Ui.Hint("Found in the game log, so there's nothing to pick: the deaths of all your characters are posted, old and new ones. " +
+                    "Players who join or leave your area, or die there after you, are other players and never posted. " +
+                    "If the app gets one wrong, right-click its death in the Deaths list.", wide), null);
+            }
 
-            // Posting
-            postText = Ui.Check("Post a message as soon as you die");
-            capture = Ui.Check("Add a screenshot of the Death Summary when you open it in the game");
-            var posting = new FlowLayoutPanel();
-            posting.FlowDirection = FlowDirection.TopDown;
-            posting.AutoSize = true;
-            posting.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            posting.Margin = new Padding(0, 6, 0, 0);
-            posting.Controls.Add(postText);
-            posting.Controls.Add(capture);
-            AddRow(grid, "Posting", posting, null);
-            AddRow(grid, "", Ui.Hint("Without the first one, a death is posted once it's known how it ended: with its Death Summary screenshot if you open it, else as text when you resurrect. " +
-                                     "With neither, deaths are only listed in the window, not posted.", wide), null);
-
-            autostart = Ui.Check("Start with Windows (runs in the tray, no window)");
+            autostart = Ui.Check("Start with Windows");
             AddRow(grid, "Windows", autostart, null);
 
             // Files
@@ -189,7 +188,18 @@ namespace DeathRecapPoster
             browseLog = Ui.Button("Browse...");
             browseLog.Click += delegate { BrowseLog(); };
             AddRow(grid, "Game log", logPath, browseLog);
-            AddRow(grid, "", Ui.Hint("The game's logs\\Client.txt. Found automatically; change it only if it's wrong.", wide), null);
+            logHint = Ui.Hint(LogHint, wide);
+            AddRow(grid, "", logHint, null);
+            logPath.TextChanged += delegate
+            {
+                // Setup: a note that the game log wasn't found (or couldn't be read) is wrong once
+                // another path is typed in. A wrong one is still caught at Install.
+                if (setupMode && !loading && runningTyped == null && scanNote != null)
+                {
+                    scanNote = null;
+                    RenderCharacters();
+                }
+            };
             saveDir.Dock = DockStyle.Fill;
             saveDir.Margin = new Padding(3, 4, 3, 3);
             browseSave = Ui.Button("Browse...");
@@ -197,14 +207,11 @@ namespace DeathRecapPoster
             AddRow(grid, "Keep screenshots in", saveDir, browseSave);
             AddRow(grid, "", Ui.Hint("Optional: also save each Death Summary screenshot in this folder.", wide), null);
 
-            foreach (Control c in new Control[] { webhook, username, logPath, saveDir })
+            foreach (Control c in new Control[] { webhook, logPath, saveDir })
             {
                 c.TextChanged += delegate { RaiseChanged(); };
             }
-            foreach (CheckBox c in new[] { postText, capture, autostart })
-            {
-                c.CheckedChanged += delegate { RaiseChanged(); };
-            }
+            autostart.CheckedChanged += delegate { RaiseChanged(); };
             Controls.Add(grid);
         }
 
@@ -238,11 +245,9 @@ namespace DeathRecapPoster
             try
             {
                 webhook.Text = s.WebhookUrl;
-                username.Text = s.Username;
-                postText.Checked = s.PostTextOnDeath;
-                capture.Checked = s.CaptureOnRecapClick;
                 autostart.Checked = autostartOn;
                 logPath.Text = s.LogPath;
+                loadedLog = (s.LogPath ?? "").Trim();
                 saveDir.Text = s.SaveDir;
             }
             finally
@@ -258,37 +263,67 @@ namespace DeathRecapPoster
             if (rescan || needed) StartScan();
         }
 
-        /// <summary>Whether a Discord account is linked (that's done from the tray menu).</summary>
+        /// <summary>Whether a Discord account is linked.</summary>
         public void ShowDiscord(Settings s)
         {
             linkedId = s.DiscordUserId ?? "";
             linkedName = s.DiscordName ?? "";
-            ShowPostName();
+            linkedAvatar = s.DiscordAvatarUrl ?? "";
+            ShowDiscordState();
         }
 
-        /// <summary>Which name posts are made under, with the name typed now.</summary>
-        void ShowPostName()
+        /// <summary>Whether a Discord sign-in is running, and why the last one failed (null if it didn't).</summary>
+        public void ShowLinking(bool running, string problem)
+        {
+            linking = running;
+            linkProblem = problem;
+            ShowDiscordState();
+        }
+
+        // The linked Discord account as last shown: posts are made with its name and picture.
+        Settings LinkedView()
         {
             var view = new Settings();
-            view.Username = username.Text;
             view.DiscordUserId = linkedId;
             view.DiscordName = linkedName;
-            string name = view.PostNameNote("above");
-            if (view.DiscordLinked)
+            view.DiscordAvatarUrl = linkedAvatar;
+            return view;
+        }
+
+        /// <summary>The Discord account: linking, linked (and the name posts are made under), or not.</summary>
+        void ShowDiscordState()
+        {
+            Settings view = LinkedView();
+            discordInfo.ForeColor = Ui.Grey;
+            if (!DiscordLogin.Offered)
             {
-                discordInfo.Text = "Linked to Discord as " + linkedName + ": deaths are posted with that account's picture. " + name + " Unlink it from the tray icon's menu.";
+                discordInfo.Text = "Posts are made with the webhook's own name and picture.";
+            }
+            else if (linking)
+            {
+                linkButton.Text = "Cancel linking";
+                discordInfo.Text = DiscordLinker.BrowserMessage;
+            }
+            else if (view.DiscordLinked)
+            {
+                linkButton.Text = "Unlink";
+                discordInfo.Text = "Linked as " + linkedName + ": deaths are posted with your Discord picture. " + view.PostNameNote(false);
+                if (linkProblem != null)
+                {
+                    // Linked, but the settings couldn't be saved: the link is lost when the app restarts.
+                    discordInfo.Text = linkProblem;
+                    discordInfo.ForeColor = Ui.Bad;
+                }
             }
             else
             {
-                string text = view.Username.Trim().Length > 0 ? name + " " : "";
-                text += "Leave it empty to use the webhook's own name.";
-                if (DiscordLogin.Offered)
+                linkButton.Text = "Link your Discord account...";
+                discordInfo.Text = "Optional: posts then show your Discord name and picture. Without it, they show the webhook's own name and picture.";
+                if (linkProblem != null)
                 {
-                    text += setupMode
-                        ? " After setup, you can link your Discord account from the tray icon's menu, to post with your Discord name and picture."
-                        : " To post with your Discord name and picture, right-click the tray icon and choose Link your Discord account.";
+                    discordInfo.Text = linkProblem;
+                    discordInfo.ForeColor = Ui.Bad;
                 }
-                discordInfo.Text = text;
             }
         }
 
@@ -302,6 +337,14 @@ namespace DeathRecapPoster
         void RenderCharacters()
         {
             if (known == null) return;
+            if (setupMode)
+            {
+                // Setup lists no characters: it only says when the game log can't be used.
+                bool problem = scanNote != null && runningTyped == null;
+                logHint.Text = problem ? scanNote : LogHint;
+                logHint.ForeColor = problem ? SystemColors.ControlText : Ui.Grey;
+                return;
+            }
             // The same rules the app follows, applied to what the log says.
             Settings view = known.Clone();
             if (scanned != null) view.Learn(scanned);
@@ -340,13 +383,33 @@ namespace DeathRecapPoster
             return string.Join(", ", names.GetRange(0, Shown).ToArray()) + " and " + (names.Count - Shown) + " more";
         }
 
+        /// <summary>
+        /// The app changed the game log itself (it found or followed another one) while other
+        /// edits here aren't saved yet: the box shows it, unless you edited the box.
+        /// </summary>
+        public void FollowLog(string path)
+        {
+            if (!string.Equals(logPath.Text.Trim(), loadedLog, StringComparison.OrdinalIgnoreCase)) return;
+            loading = true;
+            try
+            {
+                logPath.Text = path ?? "";
+            }
+            finally
+            {
+                loading = false;
+            }
+            loadedLog = (path ?? "").Trim();
+        }
+
         public void ApplyTo(Settings s)
         {
             s.WebhookUrl = webhook.Text.Trim();
-            s.Username = username.Text.Trim();
-            s.PostTextOnDeath = postText.Checked;
-            s.CaptureOnRecapClick = capture.Checked;
-            s.LogPath = logPath.Text.Trim();
+            // The game log only if you changed the box: else it's kept as the app has it, which
+            // may be a log it followed since the box was filled.
+            string typed = logPath.Text.Trim();
+            if (!string.Equals(typed, loadedLog, StringComparison.OrdinalIgnoreCase)) s.LogPath = typed;
+            loadedLog = (s.LogPath ?? "").Trim();
             s.SaveDir = saveDir.Text.Trim();
         }
 
@@ -371,9 +434,8 @@ namespace DeathRecapPoster
                 SetTestResult("Paste a Discord webhook URL first.", Ui.Bad);
                 return;
             }
-            // Posted the way deaths will be: with the linked Discord account's picture, if any.
-            Settings view = known != null ? known.Clone() : new Settings();
-            view.Username = username.Text.Trim();
+            // Posted the way deaths will be: with the linked Discord account's name and picture, if any.
+            Settings view = LinkedView();
             var client = new DiscordClient(url, view.PostName(), view.PostAvatar());
             testButton.Enabled = false;
             SetTestResult("Sending...", Ui.Grey);
@@ -427,7 +489,7 @@ namespace DeathRecapPoster
                 string error = null;
                 try
                 {
-                    path = typed.Length > 0 && File.Exists(typed) ? typed : LogLocator.Detect(new Settings());
+                    path = typed.Length > 0 && File.Exists(typed) ? typed : DetectLog();
                     if (path != null) found = CharacterScanner.Scan(path, Engine.HistoryBytes);
                 }
                 catch (Exception e)
@@ -453,7 +515,7 @@ namespace DeathRecapPoster
             scanned = null;
             if (path == null)
             {
-                scanNote = "The game log wasn't found yet. Start Path of Exile 2 once, or choose its logs\\Client.txt below.";
+                scanNote = "The game log wasn't found yet. Start Path of Exile 2 once, or choose its logs\\Client.txt" + (setupMode ? " with Browse." : " below.");
                 RenderCharacters();
                 return;
             }

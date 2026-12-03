@@ -26,6 +26,9 @@ namespace DeathRecapPoster
         {
             var serializer = new JavaScriptSerializer();
             serializer.MaxJsonLength = int.MaxValue;
+            // JavaScriptSerializer turns a string written "\/Date(n)\/" into a date, which can't be
+            // written back as it was. \u002F is the same '/', so the string stays a string.
+            if (text != null) text = text.Replace("\"\\/Date(", "\"\\u002FDate(");
             try
             {
                 return serializer.DeserializeObject(text);
@@ -97,7 +100,13 @@ namespace DeathRecapPoster
                 sb.Append(Convert.ToString(v, CultureInfo.InvariantCulture));
                 return;
             }
-            if (v is double || v is float || v is decimal)
+            if (v is decimal)
+            {
+                // Exactly as read (through double it could lose digits).
+                sb.Append(((decimal)v).ToString(CultureInfo.InvariantCulture));
+                return;
+            }
+            if (v is double || v is float)
             {
                 double d = Convert.ToDouble(v, CultureInfo.InvariantCulture);
                 if (double.IsNaN(d) || double.IsInfinity(d)) sb.Append("null");
@@ -204,6 +213,22 @@ namespace DeathRecapPoster
                 double x = Convert.ToDouble(v, CultureInfo.InvariantCulture);
                 if (double.IsNaN(x) || x > int.MaxValue || x < int.MinValue) return fallback;
                 return (int)Math.Round(x);
+            }
+            catch (Exception)
+            {
+                return fallback;
+            }
+        }
+
+        public static long GetLong(Dictionary<string, object> d, string key, long fallback)
+        {
+            object v;
+            if (!d.TryGetValue(key, out v) || v == null || v is string || v is bool) return fallback;
+            try
+            {
+                double x = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                if (double.IsNaN(x) || Math.Abs(x) > 9e18) return fallback;
+                return (long)Math.Round(x);
             }
             catch (Exception)
             {

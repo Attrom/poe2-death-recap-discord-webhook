@@ -71,6 +71,7 @@ namespace DeathRecapPoster
                 return 0;
             }
             Settings settings = LoadOrNew();
+            if (settings == null) return 1;
             using (var setup = new SetupForm(settings, true))
             {
                 if (setup.ShowDialog() != DialogResult.OK) return 1;
@@ -102,6 +103,7 @@ namespace DeathRecapPoster
                     return 0;
                 }
                 Settings settings = LoadOrNew();
+                if (settings == null) return 1;
                 if (!File.Exists(AppPaths.ConfigFile))
                 {
                     using (var setup = new SetupForm(settings, false))
@@ -117,28 +119,18 @@ namespace DeathRecapPoster
             }
         }
 
+        /// <summary>The settings, or null when the app mustn't start (it says why): see Settings.LoadForStart.</summary>
         static Settings LoadOrNew()
         {
-            try
+            string message;
+            Settings settings = Settings.LoadForStart(AppPaths.ConfigFile, out message);
+            if (message != null)
             {
-                return Settings.Load(AppPaths.ConfigFile) ?? new Settings();
+                // The message never holds the file's text (and so the webhook URL).
+                AppLog.Write(message.Replace("\n", " "));
+                MessageBox.Show(message, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-            catch (Exception e)
-            {
-                // Settings.Load keeps the file's text (and so the webhook URL) out of its messages.
-                AppLog.Write("Couldn't read config.json: " + e.Message);
-                string broken = AppPaths.ConfigFile + ".broken";
-                try
-                {
-                    File.Copy(AppPaths.ConfigFile, broken, true);
-                }
-                catch (Exception)
-                {
-                }
-                MessageBox.Show("The settings file couldn't be read: " + e.Message.TrimEnd('.') + ".\nA copy was kept as config.json.broken; starting with new settings.",
-                    AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return new Settings();
-            }
+            return settings;
         }
 
         static int Uninstall()

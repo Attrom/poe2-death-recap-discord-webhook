@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -17,6 +18,21 @@ namespace DeathRecapPoster
             string title = string.IsNullOrEmpty(s.WindowTitle) ? null : s.WindowTitle;
             if (cls == null && title == null) return IntPtr.Zero;
             return Native.FindWindow(cls, title);
+        }
+
+        /// <summary>
+        /// Every game window, the top one first (the one Find returns), at most 8: two Path of
+        /// Exile 2 clients can run at once, or Path of Exile 1 (same window class) beside it.
+        /// </summary>
+        public static List<IntPtr> FindAll(Settings s)
+        {
+            var all = new List<IntPtr>();
+            string cls = string.IsNullOrEmpty(s.WindowClass) ? null : s.WindowClass;
+            string title = string.IsNullOrEmpty(s.WindowTitle) ? null : s.WindowTitle;
+            if (cls == null && title == null) return all;
+            IntPtr h = IntPtr.Zero;
+            while (all.Count < 8 && (h = Native.FindWindowEx(IntPtr.Zero, h, cls, title)) != IntPtr.Zero) all.Add(h);
+            return all;
         }
 
         public static bool IsForeground(IntPtr hwnd)
@@ -39,6 +55,14 @@ namespace DeathRecapPoster
             Native.POINT p;
             Native.GetCursorPos(out p);
             return new Point(p.X, p.Y);
+        }
+
+        /// <summary>The window's title, or "" if it can't be read.</summary>
+        public static string Title(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            var buf = new StringBuilder(256);
+            return Native.GetWindowText(hwnd, buf, buf.Capacity) > 0 ? buf.ToString() : "";
         }
 
         public static string ProcessExe(IntPtr hwnd)

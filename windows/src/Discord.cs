@@ -328,15 +328,7 @@ namespace DeathRecapPoster
             return embed;
         }
 
-        /// <summary>For editing the death's message: same embed, plus the screenshot.</summary>
-        public static Dictionary<string, object> ScreenshotEdit(Death d)
-        {
-            return Obj(
-                "embeds", One(WithImage(ForDeath(d))),
-                "attachments", One(Obj("id", 0, "filename", DiscordClient.ImageName)));
-        }
-
-        /// <summary>For a new message, when the death's message can't be edited.</summary>
+        /// <summary>The death's message with its Death Summary screenshot.</summary>
         public static Dictionary<string, object> ScreenshotMessage(Death d)
         {
             return Obj("embeds", One(WithImage(ForDeath(d))), "allowed_mentions", NoMentions());
@@ -370,7 +362,7 @@ namespace DeathRecapPoster
             {
                 string id = client.Send(Obj("embeds", One(embed), "allowed_mentions", NoMentions()), null);
                 if (string.IsNullOrEmpty(id)) return "Discord didn't return a message id.";
-                embed["description"] = "Deaths will be posted here.\nThis image was added by editing the message, like a Death Summary screenshot.";
+                embed["description"] = "Deaths will be posted here, with a screenshot of the Death Summary like this picture when you open it in the game.";
                 WithImage(embed);
                 client.Edit(id, Obj("embeds", One(embed), "attachments", One(Obj("id", 0, "filename", DiscordClient.ImageName))), TestImage());
                 return null;

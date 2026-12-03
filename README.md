@@ -10,7 +10,7 @@ Posts your Path of Exile 2 deaths to a Discord channel. For Windows 10 and 11, n
 
 It runs in the tray and posts every death. Your characters are found in the game's log, so there's nothing to pick. Click the tray icon to see what was posted or to change settings.
 
-From Path of Exile 2 1.0 (December 11): after a death, click the game's **Death Summary** button, and a screenshot of it is added to the post. Play in windowed or borderless windowed mode for that.
+From Path of Exile 2 1.0 (December 11): after a death, click the game's **Death Summary** button and the death is posted with a screenshot of it; if you resurrect without opening it, it's posted as text. Play in windowed or borderless windowed mode for the screenshot.
 
 Keep your webhook URL private: anyone who has it can post to your channel.
 

@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace DeathRecapPoster
 {
@@ -12,7 +13,7 @@ namespace DeathRecapPoster
         readonly NotifyIcon tray = new NotifyIcon();
         readonly ToolStripMenuItem pauseItem;
         readonly ToolStripMenuItem discordItem;
-        DiscordLogin login;
+        readonly DiscordLinker linker;
         readonly Engine engine;
         readonly Settings settings;
         readonly EventWaitHandle showEvent;
@@ -23,6 +24,7 @@ namespace DeathRecapPoster
         readonly Icon windowIcon;
         MainForm form;
         bool toldAboutTray;
+        bool unsaved;  // the last save of config.json failed
         public bool Quitting;
 
         public TrayApp(Settings settings, bool showWindow, bool justInstalled)
@@ -39,7 +41,17 @@ namespace DeathRecapPoster
                 SaveSettings(false);
                 if (form != null && !form.IsDisposed) form.SettingsChangedOutside();
             };
+            // At quitting, when the game log was read further: see SaveAtQuit.
+            engine.ReadToChanged += SaveAtQuit;
             engine.Notify += (message, error) => Balloon(message, error);
+
+            linker = new DiscordLinker(settings, OnUi);
+            linker.Save = DiscordSettingsChanged;
+            linker.Updated = (message, problem) =>
+            {
+                Balloon(message, problem);
+                if (form != null && !form.IsDisposed) form.DiscordLinkUpdated(linker.Linking, problem ? message : null);
+            };
 
             var menu = new ContextMenuStrip();
             var open = new ToolStripMenuItem("Open " + AppInfo.Name, null, delegate { ShowWindow(); });
@@ -74,6 +86,7 @@ namespace DeathRecapPoster
             quitEvent.Reset();
             showWait = ThreadPool.RegisterWaitForSingleObject(showEvent, delegate { OnUi(ShowWindow); }, null, -1, false);
             quitWait = ThreadPool.RegisterWaitForSingleObject(quitEvent, delegate { OnUi(Quit); }, null, -1, false);
+            SystemEvents.SessionEnded += OnSessionEnded;
 
             engine.Start();
             UpdateTray();
@@ -143,7 +156,7 @@ namespace DeathRecapPoster
 
         void UpdateDiscordItem()
         {
-            if (login != null) discordItem.Text = "Linking your Discord account... (click to cancel)";
+            if (linker.Linking) discordItem.Text = "Linking your Discord account... (click to cancel)";
             // An & would be taken for a keyboard shortcut in a menu item: doubled to show as typed.
             else if (settings.DiscordLinked) discordItem.Text = "Unlink Discord account (" + Shorten(settings.DiscordName, 32).Replace("&", "&&") + ")";
             else discordItem.Text = "Link your Discord account...";
@@ -151,63 +164,18 @@ namespace DeathRecapPoster
 
         static string Shorten(string s, int max)
         {
-            s = s ?? "";
-            return s.Length > max ? s.Substring(0, max - 3) + "..." : s;
+            return DiscordLinker.Shorten(s, max);
         }
 
-        /// <summary>The balloon after linking a Discord account (at most 255 characters, all a balloon shows).</summary>
-        internal static string LinkedMessage(string name, Settings s)
+        /// <summary>Link a Discord account, cancel linking, or unlink (tray menu, Settings tab).</summary>
+        public void DiscordClicked()
         {
-            return "Linked to Discord as " + Shorten(name, 32) + ". Your deaths are posted with its picture. " + s.PostNameNote("in Settings", true);
+            if (!Quitting) linker.Click();
         }
 
-        /// <summary>The balloon after unlinking it.</summary>
-        internal static string UnlinkedMessage(string name, Settings s)
+        public bool LinkingDiscord
         {
-            return "Unlinked " + Shorten(name, 32) + ". Deaths are posted with the webhook's own picture again. " + s.PostNameNote("in Settings", true);
-        }
-
-        void DiscordClicked()
-        {
-            if (login != null)
-            {
-                login.Dispose();
-                login = null;
-                Balloon("Linking your Discord account was cancelled.", false);
-                return;
-            }
-            if (settings.DiscordLinked)
-            {
-                string name = settings.DiscordName;
-                settings.UnlinkDiscord();
-                DiscordSettingsChanged();
-                Balloon(UnlinkedMessage(name, settings), false);
-                return;
-            }
-            var l = new DiscordLogin();
-            string error = l.Start((profile, problem) => OnUi(() => Linked(l, profile, problem)));
-            if (error != null)
-            {
-                Balloon(error, true);
-                return;
-            }
-            login = l;
-            Balloon("Finish in your browser: sign in to Discord if asked, then click Authorize.", false);
-        }
-
-        void Linked(DiscordLogin l, DiscordProfile profile, string problem)
-        {
-            if (login != l || Quitting) return; // cancelled meanwhile
-            login = null;
-            if (problem != null)
-            {
-                Balloon("Your Discord account wasn't linked: " + problem, true);
-                return;
-            }
-            settings.LinkDiscord(profile);
-            string error = DiscordSettingsChanged();
-            AppLog.Write("Linked a Discord account.");
-            Balloon(error ?? LinkedMessage(profile.Name, settings), error != null);
+            get { return linker.Linking; }
         }
 
         string DiscordSettingsChanged()
@@ -224,38 +192,79 @@ namespace DeathRecapPoster
             try
             {
                 settings.Save(AppPaths.ConfigFile);
+                unsaved = false;
             }
             catch (Exception e)
             {
                 error = "Couldn't save the settings: " + e.Message;
                 AppLog.Write(error);
+                unsaved = true;
             }
             if (apply) engine.ApplySettings(settings);
             return error;
+        }
+
+        /// <summary>
+        /// Windows is shutting down or you sign out (ended, not just asked: that can be cancelled):
+        /// quit properly, so a death still waiting for its Death Summary is posted as text.
+        /// </summary>
+        void OnSessionEnded(object sender, SessionEndedEventArgs e)
+        {
+            try
+            {
+                if (marshal.InvokeRequired) marshal.Invoke(new Action(Quit));
+                else Quit();
+            }
+            catch (InvalidOperationException)
+            {
+            }
         }
 
         public void Quit()
         {
             if (Quitting) return;
             Quitting = true;
+            SystemEvents.SessionEnded -= OnSessionEnded;
             AppLog.Write("Quitting.");
-            if (login != null)
-            {
-                login.Dispose();
-                login = null;
-            }
+            linker.Dispose();
             showWait.Unregister(null);
             quitWait.Unregister(null);
             if (form != null && !form.IsDisposed) form.Close();
             tray.Visible = false;
+            // A full save that failed is tried again, also if the game log wasn't read further.
+            if (unsaved) SaveAtQuit();
             engine.Dispose();
             ExitThread();
+        }
+
+        /// <summary>
+        /// At quitting. If the last full save failed, all the settings are saved (they're newer than
+        /// the file); else only how far the game log was read, so a hand edit of config.json made
+        /// meanwhile is kept. config.json is never written over in place: if it can't be replaced in
+        /// one step, it's left as it was.
+        /// </summary>
+        void SaveAtQuit()
+        {
+            try
+            {
+                if (unsaved)
+                {
+                    settings.SaveReplacing(AppPaths.ConfigFile);
+                    unsaved = false;
+                }
+                else Settings.SaveReadTo(AppPaths.ConfigFile, settings);
+            }
+            catch (Exception e)
+            {
+                AppLog.Write("Couldn't save the settings at quitting: " + e.Message);
+            }
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                SystemEvents.SessionEnded -= OnSessionEnded;
                 tray.Dispose();
                 showEvent.Dispose();
                 quitEvent.Dispose();

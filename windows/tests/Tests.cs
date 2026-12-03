@@ -55,6 +55,9 @@ namespace DeathRecapPoster.Tests
             Run("json and settings", TestSettings);
             Run("version", TestVersion);
             Run("character bookkeeping", TestCharacters);
+            Run("future characters while the app runs", TestFutureWhileRunning);
+            Run("future characters across restarts", TestFutureAcrossRestarts);
+            Run("game log moves", TestLogMoves);
             Run("embeds", TestEmbeds);
             Run("discord client", TestDiscord);
             Run("discord account", TestDiscordLogin);
@@ -64,6 +67,8 @@ namespace DeathRecapPoster.Tests
             Run("engine end to end", TestEngine);
             Run("engine and the death screen", TestEngineDeathScreen);
             Run("engine priming", TestPriming);
+            Run("quitting the app saves config.json safely", TestQuitApp);
+            Run("app log keeps settings out", TestAppLogPrivate);
             Run("install and uninstall", TestInstall);
             Run("single instance", TestSingleInstance);
             if (visual)
@@ -133,6 +138,16 @@ namespace DeathRecapPoster.Tests
             }
             Application.DoEvents();
             return until();
+        }
+
+        /// <summary>The game windows the engine sees are only the one its FindGameWindow fake returns.</summary>
+        static void OneWindow(Engine e)
+        {
+            e.FindGameWindows = () =>
+            {
+                IntPtr w = e.FindGameWindow();
+                return w == IntPtr.Zero ? new List<IntPtr>() : new List<IntPtr> { w };
+            };
         }
 
         const string P = "2026/12/02 16:40:18 47871734 3ef23348 [INFO Client 16124] ";
@@ -258,6 +273,36 @@ namespace DeathRecapPoster.Tests
             Equal(1, lines.Count, "first cut line dropped when starting mid-file");
             Equal("partial done", lines.Count > 0 ? lines[0] : null, "only whole lines");
             Equal(28L, end, "end offset at the end of the file");
+
+            // Where the characters scan starts (from: how far the log was read, backed up): a line
+            // starting right there is read, one cut in half isn't (also in a CRLF or in a
+            // 2-byte character).
+            string scan = Path.Combine(root, "scan.txt");
+            string la = P + ": Alpha_One (Warrior) is now level 2\r\n";
+            string lb = P + ": Beta_Two (Witch) is now level 3\r\n";
+            string lc = P + ": Gamma_Thrée (Monk) is now level 5\r\n";
+            string ld = P + ": Delta_Four (Ranger) is now level 4\r\n";
+            Func<string, int> size = text => Encoding.UTF8.GetByteCount(text);
+            File.WriteAllBytes(scan, Encoding.UTF8.GetBytes(la + lb + lc + ld));
+            long b0 = size(la), c0 = b0 + size(lb), d0 = c0 + size(lc), all = d0 + size(ld);
+            Func<long, long, string> names = (maxBytes, from) =>
+            {
+                List<string> n = CharacterScanner.Scan(scan, maxBytes, from).ConvertAll(c => c.Name);
+                n.Sort(StringComparer.Ordinal);
+                return string.Join(",", n.ToArray());
+            };
+            Equal("Alpha_One,Beta_Two,Delta_Four,Gamma_Thrée", names(1 << 20, -1), "scan: the whole log");
+            Equal("Delta_Four", names(all - d0, -1), "scan: the last bytes start at a line: it's read");
+            Equal("Beta_Two,Delta_Four,Gamma_Thrée", names(0, b0), "scan: from a line's start: that line is read");
+            Equal("Beta_Two,Delta_Four,Gamma_Thrée", names(0, b0 - 1), "scan: from the \\n of a CRLF: the next line is read");
+            Equal("Beta_Two,Delta_Four,Gamma_Thrée", names(0, b0 - 2), "scan: from the \\r of a CRLF: the next line is read");
+            Equal("Delta_Four,Gamma_Thrée", names(0, b0 + 5), "scan: from inside a line: it's skipped");
+            Equal("Delta_Four", names(0, c0 + size(P + ": Gamma_Thr") + 1), "scan: from inside a 2-byte character: that line is skipped");
+            Equal("Alpha_One,Beta_Two,Delta_Four,Gamma_Thrée", names(1 << 20, d0), "scan: from further on than the last bytes: not used");
+            Equal("", names(0, all), "scan: from the end: nothing");
+            Equal("", names(0, -1), "scan: no bytes: nothing");
+            File.WriteAllBytes(scan, new byte[0]);
+            Equal("", names(1000, 0), "scan: an empty log: nothing");
         }
 
         // --- settings -----------------------------------------------------------------------
@@ -280,7 +325,8 @@ namespace DeathRecapPoster.Tests
             }
             string json = "{\"webhook_url\": \"https://discord.com/api/webhooks/1/abc\", \"characters\": [\"A\", \"a\", \" B \"], " +
                 "\"button_rect\": [0.1, 0.2, 0.3, 0.4], \"capture_rect\": null, \"capture_delay_ms\": 750, \"future_key\": {\"x\": [1, 2]}, " +
-                "\"other_players\": [\"B\", \"C\"], \"max_screenshots_per_death\": 0, \"auto_add_new_characters\": false, \"log_history_read\": \"C:\\\\x\\\\Client.txt\"}";
+                "\"other_players\": [\"B\", \"C\"], \"max_screenshots_per_death\": 0, \"auto_add_new_characters\": false, \"log_history_read\": \"C:\\\\x\\\\Client.txt\", " +
+                "\"username\": \"Typed\", \"post_text_on_death\": true, \"capture_on_recap_click\": false}";
             string path = Path.Combine(root, "cfg", "config.json");
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             File.WriteAllText(path, json);
@@ -290,9 +336,11 @@ namespace DeathRecapPoster.Tests
             Equal(1, s.OtherPlayers.Count, "yours wins over other player");
             Equal(750, s.CaptureDelayMs, "delay");
             Equal(1, s.MaxScreenshotsPerDeath, "max shots clamped to at least 1");
-            Check(s.PostTextOnDeath && s.CaptureOnRecapClick, "defaults kept");
+            Equal("", s.PostName(), "a name typed in an older version isn't used: posts have the webhook's own name");
             s.Save(path);
             string saved = File.ReadAllText(path);
+            Check(saved.Contains("\"username\": \"Typed\"") && saved.Contains("\"post_text_on_death\": true") && saved.Contains("\"capture_on_recap_click\": false"),
+                "older versions' options are kept as they were, unused");
             Check(saved.Contains("\"future_key\""), "unknown key kept");
             Check(saved.Contains("\"auto_add_new_characters\": false"), "the old auto-add option is kept");
             Check(saved.Contains("\"button_rect\""), "an old setup's button position is kept as it was");
@@ -337,6 +385,516 @@ namespace DeathRecapPoster.Tests
                 Check(message != null, "broken config rejected: " + text.Substring(text.Length - 12).Replace("\n", " "));
                 Check(message != null && !message.Contains("SECRETTOKEN") && !message.Contains("webhooks"), "error doesn't repeat the file: " + message);
                 Check(message != null && message.Contains("config.json is not valid JSON"), "error says what's wrong: " + message);
+            }
+            // How far the game log was read: a size past 4 GB is kept, a value that isn't a size is 0.
+            foreach (long v in new[] { 3000000123L, 5000000000L })
+            {
+                var r = new Settings();
+                r.HistoryRead = @"C:\x\Client.txt";
+                r.HistoryReadTo = v;
+                r.Save(path);
+                Equal(v, Settings.Load(path).HistoryReadTo, "log_read_to " + v + ": round trip");
+                Equal(v, r.Clone().HistoryReadTo, "log_read_to " + v + ": copied");
+            }
+            foreach (string v in new[] { "-5", "\"12\"", "1e30", "null", "[1]", "true", "{}" })
+            {
+                File.WriteAllText(path, "{\"log_read_to\": " + v + ", \"future_key\": 1}");
+                Settings r = Settings.Load(path);
+                Equal(0L, r.HistoryReadTo, "log_read_to " + v + ": read as 0");
+                r.Save(path);
+                Check(File.ReadAllText(path).Contains("\"future_key\""), "log_read_to " + v + ": unknown key still kept");
+            }
+            File.WriteAllText(path, "{\"future_key\": 1}");
+            Equal(0L, Settings.Load(path).HistoryReadTo, "log_read_to missing: 0");
+            Equal("", Settings.Load(path).HistoryHead, "log_head missing: unknown");
+            {
+                var r = new Settings();
+                r.HistoryHead = "0123456789ABCDEF0123456789ABCDEF01234567";
+                r.Save(path);
+                Equal(r.HistoryHead, Settings.Load(path).HistoryHead, "log_head: round trip");
+                Equal(r.HistoryHead, r.Clone().HistoryHead, "log_head: copied");
+            }
+
+            // A config.json written by 0.3.0: none of the new keys. It loads with everything else as
+            // it was; the log is read as before (its last bytes). Saving it adds the new keys, and the
+            // keys 0.3.1 no longer has are kept as they were.
+            {
+                File.WriteAllText(path, "{\n" +
+                    "  \"webhook_url\": \"https://discord.com/api/webhooks/1/old\",\n" +
+                    "  \"characters\": [\"Old_Main\", \"Old_Guess\"],\n" +
+                    "  \"other_players\": [\"Old_Pal\"],\n" +
+                    "  \"auto_added_characters\": [\"Old_Guess\"],\n" +
+                    "  \"log_history_read\": \"C:\\\\Games\\\\PoE2\\\\logs\\\\Client.txt\",\n" +
+                    "  \"log_path\": \"C:\\\\Games\\\\PoE2\\\\logs\\\\Client.txt\",\n" +
+                    "  \"username\": \"Old name\",\n" +
+                    "  \"post_text_on_death\": false,\n" +
+                    "  \"capture_on_recap_click\": true,\n" +
+                    "  \"capture_delay_ms\": 450,\n" +
+                    "  \"max_screenshots_per_death\": 2,\n" +
+                    "  \"arm_timeout_s\": 77,\n" +
+                    "  \"max_image_width\": 1600,\n" +
+                    "  \"save_dir\": \"C:\\\\Shots\",\n" +
+                    "  \"window_class\": \"OldClass\",\n" +
+                    "  \"window_title\": \"Old title\",\n" +
+                    "  \"poll_interval_ms\": 333,\n" +
+                    "  \"discord_user_id\": \"123456789012345678\",\n" +
+                    "  \"discord_name\": \"Old Discord\",\n" +
+                    "  \"discord_avatar_url\": \"https://cdn.discordapp.com/avatars/123456789012345678/abc.png\"\n" +
+                    "}\n");
+                Settings o = Settings.Load(path);
+                Equal(0L, o.HistoryReadTo, "0.3.0 config: log_read_to is 0 (the log's last bytes are read, as before)");
+                Equal("", o.HistoryHead, "0.3.0 config: log_head unknown");
+                Equal(0, o.AutoAddedAt.Count, "0.3.0 config: no auto_added_at");
+                Equal("https://discord.com/api/webhooks/1/old", o.WebhookUrl, "0.3.0 config: webhook");
+                Equal("Old_Main,Old_Guess", string.Join(",", o.Characters), "0.3.0 config: characters");
+                Equal("Old_Pal", string.Join(",", o.OtherPlayers), "0.3.0 config: other players");
+                Check(o.IsAutoAdded("Old_Guess") && !o.IsAutoAdded("Old_Main"), "0.3.0 config: guesses");
+                Equal(@"C:\Games\PoE2\logs\Client.txt", o.HistoryRead, "0.3.0 config: log_history_read");
+                Equal(@"C:\Games\PoE2\logs\Client.txt", o.LogPath, "0.3.0 config: log_path");
+                Equal(450, o.CaptureDelayMs, "0.3.0 config: capture_delay_ms");
+                Equal(2, o.MaxScreenshotsPerDeath, "0.3.0 config: max_screenshots_per_death");
+                Equal(77, o.ArmTimeoutS, "0.3.0 config: arm_timeout_s");
+                Equal(1600, o.MaxImageWidth, "0.3.0 config: max_image_width");
+                Equal(@"C:\Shots", o.SaveDir, "0.3.0 config: save_dir");
+                Equal("OldClass", o.WindowClass, "0.3.0 config: window_class");
+                Equal("Old title", o.WindowTitle, "0.3.0 config: window_title");
+                Equal(333, o.PollIntervalMs, "0.3.0 config: poll_interval_ms");
+                Equal("123456789012345678", o.DiscordUserId, "0.3.0 config: discord_user_id");
+                Equal("Old Discord", o.DiscordName, "0.3.0 config: discord_name");
+                Equal("https://cdn.discordapp.com/avatars/123456789012345678/abc.png", o.DiscordAvatarUrl, "0.3.0 config: discord_avatar_url");
+                o.HistoryReadTo = 4242;
+                o.Save(path);
+                string savedOld = File.ReadAllText(path);
+                Check(savedOld.Contains("\"log_read_to\": 4242"), "0.3.0 config: saving adds log_read_to");
+                Check(savedOld.Contains("\"log_head\""), "0.3.0 config: saving adds log_head");
+                Check(savedOld.Contains("\"username\": \"Old name\"") && savedOld.Contains("\"post_text_on_death\": false") && savedOld.Contains("\"capture_on_recap_click\": true"),
+                    "0.3.0 config: keys 0.3.1 doesn't use are kept");
+                Settings oldBack = Settings.Load(path);
+                Equal(4242L, oldBack.HistoryReadTo, "0.3.0 config: log_read_to read back");
+                Equal("Old_Main,Old_Guess", string.Join(",", oldBack.Characters), "0.3.0 config: characters read back");
+            }
+
+            // The death that added each guess: kept for guesses only.
+            {
+                var r = new Settings();
+                var when = new DateTime(2026, 12, 2, 16, 40, 18);
+                r.AddCharacter("Guess_A", true);
+                r.AddCharacter("Sure_B", false);
+                r.NoteAddedAt("Guess_A", when.AddMinutes(-1));
+                r.NoteAddedAt("guess_a", when);  // the same name: replaced
+                r.NoteAddedAt("Sure_B", when);
+                Equal(true, r.AddedAt("Guess_A", when), "auto_added_at: the death that added it");
+                Equal(false, r.AddedAt("Guess_A", when.AddSeconds(1)), "auto_added_at: another death");
+                Equal(null, r.AddedAt("Unknown_C", when), "auto_added_at: a name not noted isn't known");
+                r.Save(path);
+                Settings back = Settings.Load(path);
+                Equal(1, back.AutoAddedAt.Count, "auto_added_at: saved once, for the guess only: " + string.Join(", ", back.AutoAddedAt));
+                Equal(true, back.AddedAt("Guess_A", when), "auto_added_at: round trip");
+                Equal(null, back.AddedAt("Sure_B", when), "auto_added_at: not for a sure name");
+                File.WriteAllText(path, "{\"characters\": [\"Guess_A\", \"Sure_B\"], \"auto_added_characters\": [\"Guess_A\"], \"auto_added_at\": [\"2026/12/02 16:40:18 Guess_A\", \"2026/12/02 16:40:18 Sure_B\", \"2026/12/02 16:40:18 Gone_D\", \"junk\", 5]}");
+                back = Settings.Load(path);
+                Equal(1, back.AutoAddedAt.Count, "auto_added_at: entries that aren't for a guess are dropped when read: " + string.Join(", ", back.AutoAddedAt));
+                Equal(true, back.AddedAt("Guess_A", when), "auto_added_at: the guess's entry is kept");
+            }
+
+            // At quitting only how far the log was read is written: hand edits are kept, a file
+            // that's gone isn't made again, nor one about another log changed.
+            {
+                var now = new Settings();
+                now.WebhookUrl = "https://discord.com/api/webhooks/1/abc";
+                now.HistoryRead = @"C:\x\Client.txt";
+                now.HistoryReadTo = 100;
+                now.Save(path);
+                Settings edited = Settings.Load(path);
+                edited.WebhookUrl = "https://discord.com/api/webhooks/2/edited";
+                edited.Characters.Add("Hand_Added");
+                edited.Save(path);
+                now.HistoryReadTo = 5000000000L;
+                now.HistoryHead = "ABCDEF";
+                Settings.SaveReadTo(path, now);
+                Settings merged = Settings.Load(path);
+                Equal(5000000000L, merged.HistoryReadTo, "SaveReadTo: how far the log was read is written");
+                Equal("ABCDEF", merged.HistoryHead, "SaveReadTo: and its head");
+                Equal("https://discord.com/api/webhooks/2/edited", merged.WebhookUrl, "SaveReadTo: a webhook edited by hand is kept");
+                Check(merged.IsMine("Hand_Added"), "SaveReadTo: a character added by hand is kept");
+                var other = new Settings();
+                other.HistoryRead = @"D:\y\Client.txt";
+                other.HistoryReadTo = 7;
+                Settings.SaveReadTo(path, other);
+                Equal(5000000000L, Settings.Load(path).HistoryReadTo, "SaveReadTo: not into a file about another log");
+                File.Delete(path);
+                Settings.SaveReadTo(path, now);
+                Check(!File.Exists(path), "SaveReadTo: a config.json that's gone isn't made again");
+            }
+
+            // Starting the app: a config.json that can't be read never turns into new settings that
+            // would then be saved over the only copy of the webhook.
+            {
+                string sdir = Path.Combine(root, "start-load");
+                Directory.CreateDirectory(sdir);
+                string scfg = Path.Combine(sdir, "config.json");
+                const string hook = "https://discord.com/api/webhooks/5/startToken";
+                string msg;
+
+                Settings fresh = Settings.LoadForStart(scfg, out msg);
+                Check(fresh != null && msg == null && fresh.WebhookUrl == "", "start: no config.json: new settings, nothing to say");
+
+                var good = new Settings();
+                good.WebhookUrl = hook;
+                good.Save(scfg);
+                Settings loaded = Settings.LoadForStart(scfg, out msg);
+                Check(loaded != null && msg == null && loaded.WebhookUrl == hook, "start: a good config.json loads");
+
+                // Cut short (a crash while an old version copied over it): kept as .broken, and the
+                // webhook is still found in it. The message doesn't repeat it.
+                string text = File.ReadAllText(scfg);
+                File.WriteAllText(scfg, text.Substring(0, text.Length - 5));
+                Settings salvaged = Settings.LoadForStart(scfg, out msg);
+                Check(salvaged != null && salvaged.WebhookUrl == hook, "start: broken config.json: new settings with its webhook: " + (salvaged == null ? "null" : salvaged.WebhookUrl));
+                Check(msg != null && msg.Contains("config.json.broken") && msg.Contains("webhook") && !msg.Contains("startToken"), "start: broken: it says so, without the webhook: " + msg);
+                Check(File.Exists(scfg + ".broken") && File.ReadAllText(scfg + ".broken") == text.Substring(0, text.Length - 5), "start: broken: a copy is kept as config.json.broken");
+                File.Delete(scfg + ".broken");
+
+                File.WriteAllText(scfg, "{\"webhook_url\": \"https:\\/\\/discord.com\\/api\\/webhooks\\/5\\/startToken\", \"characters\": [");
+                Equal(hook, Settings.LoadForStart(scfg, out msg).WebhookUrl, "start: broken, the webhook written with \\/: found");
+                File.WriteAllText(scfg, "{\"webhook_url\": \"https://example.com/x\", ");
+                Settings noHook = Settings.LoadForStart(scfg, out msg);
+                Check(noHook != null && noHook.WebhookUrl == "" && msg != null && !msg.Contains("webhook from it"), "start: broken, no webhook in it: new settings without one");
+                Equal("", Settings.FindWebhook(""), "FindWebhook: nothing");
+                Equal("", Settings.FindWebhook("\"webhook_url\": \"not a url\""), "FindWebhook: not a webhook");
+                File.Delete(scfg + ".broken");
+
+                // Can't be opened (another program has it open without sharing): tried again, then
+                // the app doesn't start, and the file is left as it was.
+                good.Save(scfg);
+                string before = File.ReadAllText(scfg);
+                int attempts = Settings.OpenAttempts, wait = Settings.OpenRetryMs;
+                Settings.OpenAttempts = 3;
+                Settings.OpenRetryMs = 20;
+                try
+                {
+                    Settings locked;
+                    using (var hold = new FileStream(scfg, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                    {
+                        locked = Settings.LoadForStart(scfg, out msg);
+                    }
+                    Check(locked == null, "start: config.json can't be opened: the app doesn't start");
+                    Check(msg != null && msg.Contains("can't be opened") && !msg.Contains("startToken"), "start: can't be opened: it says so: " + msg);
+                    Equal(before, File.ReadAllText(scfg), "start: can't be opened: config.json is as it was");
+                    Check(!File.Exists(scfg + ".broken"), "start: can't be opened: it isn't taken as broken");
+
+                    // Held only for a moment: it's waited for.
+                    Settings.OpenAttempts = 40;
+                    var brief = new FileStream(scfg, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    var release = new Thread(() =>
+                    {
+                        Thread.Sleep(200);
+                        brief.Dispose();
+                    });
+                    release.Start();
+                    Settings waited = Settings.LoadForStart(scfg, out msg);
+                    release.Join();
+                    Check(waited != null && msg == null && waited.WebhookUrl == hook, "start: held open for a moment: loads once it's let go");
+                }
+                finally
+                {
+                    Settings.OpenAttempts = attempts;
+                    Settings.OpenRetryMs = wait;
+                }
+
+                // A save stopped midway left config.json gone and its backup there: the backup is used.
+                File.Move(scfg, Settings.BackupOf(scfg));
+                Settings fromBak = Settings.LoadForStart(scfg, out msg);
+                Check(fromBak != null && fromBak.WebhookUrl == hook, "start: only config.json.bak there: its settings");
+                fromBak.Save(scfg);
+                Check(File.Exists(scfg) && !File.Exists(Settings.BackupOf(scfg)), "start: saved again, config.json is back and the backup gone");
+            }
+
+            // At quitting, config.json (which holds the webhook) is never written in place: the new
+            // text goes to config.json.tmp, which then replaces it in one step. Every other key and
+            // value comes back unchanged, and a file that can't be read or parsed is left alone.
+            {
+                string qdir = Path.Combine(root, "quit-save");
+                Directory.CreateDirectory(qdir);
+                string qcfg = Path.Combine(qdir, "config.json");
+                string qtmp = qcfg + ".tmp";
+                var qnow = new Settings();
+                qnow.HistoryRead = @"C:\x\Client.txt";
+                qnow.HistoryReadTo = 1234;
+                qnow.HistoryHead = "0123456789ABCDEF0123456789ABCDEF01234567";
+                Func<string, bool> left = what =>
+                {
+                    Check(!File.Exists(qtmp) && !Directory.Exists(qtmp) && !File.Exists(Settings.BackupOf(qcfg)), "quit save, " + what + ": nothing left beside config.json");
+                    return true;
+                };
+
+                // Edited by hand: values the app would clamp, ignore or tidy, and keys it doesn't know.
+                string hand = "{\n" +
+                    "  \"webhook_url\": \"https://discord.com/api/webhooks/3/hand\",\n" +
+                    "  \"characters\": [\"Dup_Name\", \"dup_name\", \" Spaced \", \"\", 7],\n" +
+                    "  \"other_players\": [\"Dup_Name\"],\n" +
+                    "  \"auto_added_characters\": [\"Not_Mine\"],\n" +
+                    "  \"auto_added_at\": [\"junk\", 5],\n" +
+                    "  \"log_history_read\": \"C:\\\\x\\\\Client.txt\",\n" +
+                    "  \"log_read_to\": 99,\n" +
+                    "  \"poll_interval_ms\": 1,\n" +
+                    "  \"arm_timeout_s\": 999999999,\n" +
+                    "  \"capture_delay_ms\": \"fast\",\n" +
+                    "  \"max_image_width\": 1.50,\n" +
+                    "  \"window_title\": null,\n" +
+                    "  \"username\": \"Old name\",\n" +
+                    "  \"post_text_on_death\": false,\n" +
+                    "  \"future_object\": {\"a\": [1, {\"b\": null}], \"c\": \"\\u00e9\\\"\\\\\\n\"},\n" +
+                    "  \"future_decimal\": 0.12345678901234567890123456,\n" +
+                    "  \"future_big\": 123456789012345678901234567,\n" +
+                    "  \"future_double\": 1e300,\n" +
+                    "  \"future_empty\": [],\n" +
+                    "  \"future_when\": \"\\/Date(1000+0100)\\/\",\n" +
+                    "  \"zz_last\": true\n" +
+                    "}\n";
+                File.WriteAllText(qcfg, hand);
+                Dictionary<string, object> before = Json.ParseObject(hand);
+                Settings.SaveReadTo(qcfg, qnow);
+                left("hand edits");
+                Dictionary<string, object> after = Json.ParseObject(File.ReadAllText(qcfg));
+                Equal(1234L, Json.GetLong(after, "log_read_to", -1), "quit save: log_read_to written");
+                Equal(qnow.HistoryHead, Json.GetString(after, "log_head", null), "quit save: log_head written");
+                Equal(string.Join(",", before.Keys) + ",log_head", string.Join(",", after.Keys), "quit save: the same keys, in the same order");
+                foreach (string k in before.Keys)
+                {
+                    if (k == "log_read_to") continue;
+                    object av;
+                    after.TryGetValue(k, out av);
+                    Check(SameJson(before[k], av), "quit save: " + k + " unchanged (" + Json.Serialize(before[k], false) + " -> " + Json.Serialize(av, false) + ")");
+                }
+                Equal("/Date(1000+0100)/", Json.GetString(after, "future_when", null), "quit save: a string written \\/Date(n)\\/ stays that string");
+                Check(Settings.Load(qcfg) != null, "quit save: the file still loads");
+
+                // The new text can't be written (a full disk, say): config.json is as it was.
+                qnow.HistoryReadTo = 5678;
+                string good = File.ReadAllText(qcfg);
+                Directory.CreateDirectory(qtmp);  // config.json.tmp can't be made as a file
+                bool qthrew = false;
+                try
+                {
+                    Settings.SaveReadTo(qcfg, qnow);
+                }
+                catch (Exception)
+                {
+                    qthrew = true;
+                }
+                Directory.Delete(qtmp);
+                Check(qthrew, "quit save, the new text can't be written: it says so");
+                Equal(good, File.ReadAllText(qcfg), "quit save, the new text can't be written: config.json is as it was");
+                left("the new text can't be written");
+
+                // config.json can't be replaced (held open by another program that doesn't let it be
+                // deleted): it isn't written over in place instead.
+                qthrew = false;
+                using (var hold = new FileStream(qcfg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    try
+                    {
+                        Settings.SaveReadTo(qcfg, qnow);
+                    }
+                    catch (Exception)
+                    {
+                        qthrew = true;
+                    }
+                }
+                Check(qthrew, "quit save, config.json can't be replaced: it says so");
+                Equal(good, File.ReadAllText(qcfg), "quit save, config.json can't be replaced: it's as it was");
+                left("config.json can't be replaced");
+
+                // The same for a full save at quitting (SaveReplacing), and for an ordinary full save
+                // (Save): before 0.3.1 it copied over the file in place.
+                Settings qfull = Settings.Load(qcfg);
+                qfull.Characters.Add("Full_Save");
+                qthrew = false;
+                using (var hold = new FileStream(qcfg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    try
+                    {
+                        qfull.SaveReplacing(qcfg);
+                    }
+                    catch (Exception)
+                    {
+                        qthrew = true;
+                    }
+                }
+                Check(qthrew, "full save at quitting, config.json can't be replaced: it says so");
+                Equal(good, File.ReadAllText(qcfg), "full save at quitting, config.json can't be replaced: it's as it was");
+                left("full save at quitting, config.json can't be replaced");
+                qthrew = false;
+                using (var hold = new FileStream(qcfg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    try
+                    {
+                        qfull.Save(qcfg);
+                    }
+                    catch (Exception)
+                    {
+                        qthrew = true;
+                    }
+                }
+                Check(qthrew, "ordinary full save, config.json can't be replaced: it says so");
+                Equal(good, File.ReadAllText(qcfg), "ordinary full save, config.json can't be replaced: it's as it was, not copied over");
+                left("ordinary full save, config.json can't be replaced");
+
+                // Held open only for a moment (antivirus, OneDrive): the save at quitting waits, then
+                // replaces it. (An ordinary save doesn't wait: it runs on the thread that watches clicks.)
+                var brief = new FileStream(qcfg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                var release = new Thread(() =>
+                {
+                    Thread.Sleep(150);
+                    brief.Dispose();
+                });
+                release.Start();
+                Exception briefError = null;
+                try
+                {
+                    qfull.SaveReplacing(qcfg);
+                }
+                catch (Exception ex)
+                {
+                    briefError = ex;
+                }
+                release.Join();
+                Check(briefError == null && Settings.Load(qcfg).IsMine("Full_Save"), "full save at quitting, config.json held open for a moment: saved once it's let go" + (briefError == null ? "" : ": " + briefError.Message));
+                left("held open for a moment");
+                File.WriteAllText(qcfg, good);
+
+                // Replace fails after it moved config.json aside (Windows' ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+                // the old file under a random name): the new text, which is whole, takes its place.
+                Action<string, string> replace = Settings.ReplaceFile;
+                string aside = qcfg + "~RF0001.TMP";
+                try
+                {
+                    Settings.ReplaceFile = (written, p) =>
+                    {
+                        File.Move(p, aside);
+                        throw new IOException("Unable to move the replacement file to the file to be replaced (test).");
+                    };
+                    File.WriteAllText(qcfg, good);
+                    qnow.HistoryReadTo = 8888;
+                    Exception qex = null;
+                    try
+                    {
+                        Settings.SaveReadTo(qcfg, qnow);
+                    }
+                    catch (Exception ex)
+                    {
+                        qex = ex;
+                    }
+                    Check(qex == null, "quit save, moved aside: no error: " + (qex == null ? "" : qex.Message));
+                    Dictionary<string, object> moved = File.Exists(qcfg) ? Json.ParseObject(File.ReadAllText(qcfg)) : new Dictionary<string, object>();
+                    Equal(8888L, Json.GetLong(moved, "log_read_to", -1), "quit save, moved aside: the new text is in config.json's place");
+                    Equal("https://discord.com/api/webhooks/3/hand", Json.GetString(moved, "webhook_url", null), "quit save, moved aside: with the webhook");
+                    left("moved aside");
+                    File.Delete(aside);
+                    Settings qs = Settings.Load(qcfg);
+                    qs.Characters.Add("Moved_Aside");
+                    qex = null;
+                    try
+                    {
+                        qs.SaveReplacing(qcfg);
+                    }
+                    catch (Exception ex)
+                    {
+                        qex = ex;
+                    }
+                    Check(qex == null && File.Exists(qcfg) && Settings.Load(qcfg).IsMine("Moved_Aside"), "full save at quitting, moved aside: saved in config.json's place");
+                    left("full save at quitting, moved aside");
+                    File.Delete(aside);
+                }
+                finally
+                {
+                    Settings.ReplaceFile = replace;
+                }
+                File.WriteAllText(qcfg, good);
+
+                // The real replace keeps the old file as config.json.bak while it swaps: gone after.
+                File.WriteAllText(Settings.BackupOf(qcfg), "{\"webhook_url\": \"https://discord.com/api/webhooks/9/stale\"}");
+                Settings.Load(qcfg).Save(qcfg);
+                Check(!File.Exists(Settings.BackupOf(qcfg)), "full save: no config.json.bak left (an old one is deleted too)");
+                File.WriteAllText(qcfg, good);
+                qnow.HistoryReadTo = 4321;
+                Settings.SaveReadTo(qcfg, qnow);
+                Check(!File.Exists(Settings.BackupOf(qcfg)), "quit save: no config.json.bak left");
+                File.WriteAllText(qcfg, good);
+
+                // config.json can't be read or parsed: it's left alone, never written as a file of
+                // two keys. The error doesn't repeat the file (it holds the webhook).
+                string[] qbroken =
+                {
+                    good.Substring(0, good.Length / 2),  // cut short
+                    "[1, 2]",
+                    "\"text\"",
+                    "",
+                    "   \n",
+                    "{\"webhook_url\": \"https://discord.com/api/webhooks/4/secret\", \"log_history_read\": \"C:\\\\x\\\\Client.txt\",}x",
+                };
+                for (int i = 0; i < qbroken.Length; i++)
+                {
+                    File.WriteAllText(qcfg, qbroken[i]);
+                    string message = null;
+                    try
+                    {
+                        Settings.SaveReadTo(qcfg, qnow);
+                    }
+                    catch (Exception e)
+                    {
+                        message = e.Message;
+                    }
+                    Check(message != null, "quit save, unreadable config.json " + i + ": it says so");
+                    Check(message == null || (!message.Contains("webhooks") && !message.Contains("secret")), "quit save, unreadable config.json " + i + ": the error doesn't repeat it: " + message);
+                    Equal(qbroken[i], File.ReadAllText(qcfg), "quit save, unreadable config.json " + i + ": left alone");
+                    left("unreadable config.json " + i);
+                }
+                File.WriteAllText(qcfg, good);
+                qthrew = false;
+                using (var hold = new FileStream(qcfg, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    try
+                    {
+                        Settings.SaveReadTo(qcfg, qnow);
+                    }
+                    catch (Exception)
+                    {
+                        qthrew = true;
+                    }
+                }
+                Check(qthrew, "quit save, config.json locked: it says so");
+                Equal(good, File.ReadAllText(qcfg), "quit save, config.json locked: left alone");
+                left("config.json locked");
+                File.WriteAllText(qcfg, "{}");
+                Settings.SaveReadTo(qcfg, qnow);
+                Equal("{}", File.ReadAllText(qcfg), "quit save: a config.json about no log is left alone");
+                var empty = new Settings();
+                empty.HistoryReadTo = 7;
+                File.WriteAllText(qcfg, good);
+                Settings.SaveReadTo(qcfg, empty);
+                Equal(good, File.ReadAllText(qcfg), "quit save: nothing is written when no log's history was read");
+                left("no log");
+                File.WriteAllText(qcfg, "{\"webhook_url\": \"https://discord.com/api/webhooks/3/hand\", \"log_history_read\": \"\"}");
+                string noLog = File.ReadAllText(qcfg);
+                Settings.SaveReadTo(qcfg, empty);
+                Equal(noLog, File.ReadAllText(qcfg), "quit save: nothing is written into a config.json about no log either");
+            }
+
+            // log_head is a fingerprint (SHA-1, 40 hex digits) of the game log's first bytes, not
+            // text from it: no character name gets into config.json through it.
+            {
+                string hlog = Path.Combine(root, "head-check", "Client.txt");
+                Directory.CreateDirectory(Path.GetDirectoryName(hlog));
+                File.WriteAllText(hlog, "2026/12/01 20:00:00 ***** LOG FILE OPENING *****\n" + P + ": Secret_Hero has joined the area.\n");
+                Equal("", LogFiles.Head(hlog), "log_head: none while the log is under " + LogFiles.HeadBytes + " bytes");
+                File.AppendAllText(hlog, new string('x', LogFiles.HeadBytes) + "\n");
+                string h = LogFiles.Head(hlog);
+                Check(System.Text.RegularExpressions.Regex.IsMatch(h, "^[0-9A-F]{40}$"), "log_head: 40 hex digits: " + h);
+                Check(h.IndexOf("Secret", StringComparison.OrdinalIgnoreCase) < 0, "log_head: no text from the log");
+                File.AppendAllText(hlog, P + ": Secret_Hero has been slain.\n");
+                Equal(h, LogFiles.Head(hlog), "log_head: the same while the log grows");
             }
             Equal("{\"a\":\"x\\\"y\\n\\u0001é\",\"b\":[1,2.5,true,null]}", Json.Serialize(Embeds.Obj("a", "x\"y\n\u0001é", "b", new object[] { 1, 2.5, true, null }), false), "json writer");
         }
@@ -390,6 +948,1443 @@ namespace DeathRecapPoster.Tests
             Check(!s.Learn(new[] { hero, mate, buddy, alt, both, mine }), "learning the same again changes nothing");
         }
 
+        /// <summary>
+        /// Characters created while the app runs, playing solo: from its first death on, each one's
+        /// deaths are posted (held until the death ends, like every death of yours), it's never
+        /// taken for another player when you switch characters, and it's saved for the next start.
+        /// </summary>
+        static void TestFutureWhileRunning()
+        {
+            using (var server = new MockDiscord())
+            using (var ui = new Control())
+            {
+                IntPtr force = ui.Handle;
+                var game = new IntPtr(4242);
+                var gameRect = new Rectangle(1000, 500, 1280, 720);
+                int x = gameRect.Left + 640, y = gameRect.Top + 600;
+                ScreenMark view = null;  // what the pretend game shows after a click
+                string log = Path.Combine(root, "future-running-client.txt");
+                string cfg = Path.Combine(root, "future-running", "config.json");
+                int seed = 1;
+                // A loading screen: the game generates the area, then names it.
+                Func<int, string, string, string> enter = (level, code, name) =>
+                    D + "Generating level " + level + " area \"" + code + "\" with seed " + (seed++) + "\n" + P + "[SCENE] Set Source [" + name + "]\n";
+                Func<string> town = () => enter(15, "G1_town", "Clearfell Encampment");
+                Func<string, int, string> inArea = (name, level) => "in **" + name + "** (area level " + level + ")";
+                File.WriteAllText(log, town());
+                var s = new Settings();
+                s.WebhookUrl = server.Url + "/api/webhooks/1/tok";
+                s.Characters.Add("Old_Hero");  // the character you had before (sure: it was in your list)
+                s.LogPath = log;
+                s.CaptureDelayMs = 50;
+                var notices = new List<string>();
+                int saves = 0;
+                Func<Settings, Engine> make = st =>
+                {
+                    var e = new Engine(st, ui);
+                    e.FindGameWindow = () => game;
+                    OneWindow(e);  // and only that window, never a real one
+                    e.IsForeground = h => h == game;
+                    e.ClientRect = h => gameRect;
+                    e.CaptureScreen = (region, maxWidth) =>
+                    {
+                        using (Bitmap screen = DeathScreenOf(gameRect.Width, gameRect.Height, view, 1, false))
+                        {
+                            return screen.Clone(new Rectangle(region.X - gameRect.X, region.Y - gameRect.Y, region.Width, region.Height), PixelFormat.Format24bppRgb);
+                        }
+                    };
+                    e.DetectLog = () => null;
+                    e.DeathAnimationMs = 0;
+                    e.Notify += (message, error) => notices.Add(message);
+                    // As the tray app does: config.json is written each time the engine changes the settings.
+                    e.SettingsChanged += () =>
+                    {
+                        saves++;
+                        st.Save(cfg);
+                    };
+                    e.ReadToChanged += () => Settings.SaveReadTo(cfg, st);  // and at quitting, how far the log was read
+                    return e;
+                };
+                Engine engine = make(s);
+                Engine first = engine;
+                try
+                {
+                    engine.Start();
+                    Check(Pump(() => !engine.Priming && engine.LogPath != null, 3000), "priming finished");
+                    Check(File.Exists(cfg) && Settings.Load(cfg).HistoryRead == log, "the log's history was read, and that's saved");
+                    Equal(0, engine.Deaths.Count, "no deaths before the app started");
+                    int sent = 0;  // messages the pretend Discord should have by now
+
+                    Action<string> feed = text =>
+                    {
+                        Append(log, text);
+                        engine.PollNow();
+                    };
+                    Func<Death> last = () => engine.Deaths[engine.Deaths.Count - 1];
+                    Func<string, int> told = name => notices.FindAll(m => m == "New character " + name + ": its deaths are posted from now on.").Count;
+                    Action<ScreenMark> click = shows =>
+                    {
+                        view = shows;
+                        engine.OnClick(x, y, false);
+                        Check(Pump(() => !engine.Checking, 5000), "the click is checked");
+                    };
+                    // A death of yours just read from the log: held, its death screen watched, nothing posted.
+                    Action<Death, string> held = (dd, what) =>
+                    {
+                        Check(engine.Armed == dd && engine.HookInstalled, what + ": its death screen is watched");
+                        Check(dd.Owner == DeathOwner.Mine && !dd.Retracted && !dd.Earlier, what + ": yours");
+                        Check(dd.TextHeld && !dd.PostPending && dd.MessageId == null && dd.RecapMessageId == null && !dd.RecapPending, what + ": held, not posted at the death");
+                        Equal(Engine.WaitingStatus, dd.Status, what + ": status");
+                        Pump(() => false, 250);
+                        Equal(sent, server.Count, what + ": nothing posted at the death");
+                    };
+                    // The message just posted: the name, the area, and the level and class when known.
+                    Action<string, string, string, string> says = (what, name, where, level) =>
+                    {
+                        string text = server.Last.BodyText;
+                        Check(text.Contains(name + " has been slain"), what + ": names " + name);
+                        Check(text.Contains(where), what + ": says " + where);
+                        if (level != null) Check(text.Contains("\"Level " + level + "\""), what + ": says Level " + level);
+                        else Check(!text.Contains("Level "), what + ": no level, as none is known");
+                    };
+                    // The death ended without its Death Summary: posted now, as one text message, and its
+                    // status says so (Engine.ResurrectedStatus after a resurrect click, else "Posted").
+                    Action<Death, string, string, string, string, string> postedTextAs = (dd, what, name, where, level, status) =>
+                    {
+                        sent++;
+                        Check(Pump(() => server.Count >= sent, 5000), what + ": posted once the death ended");
+                        Pump(() => false, 250);  // a late duplicate would show up by now
+                        Equal(sent, server.Count, what + ": one message");
+                        Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null, what + ": as text");
+                        says(what, name, where, level);
+                        Check(Pump(() => dd.Status == status, 2000), what + ": status " + dd.Status);
+                        Check(engine.Armed != dd, what + ": not watched any more");
+                    };
+                    Action<Death, string, string, string, string> postedText = (dd, what, name, where, level) =>
+                        postedTextAs(dd, what, name, where, level, "Posted");
+                    // The Death Summary is opened: the death and its screenshot, as one message.
+                    Action<Death, string, string, string, string> postedPicture = (dd, what, name, where, level) =>
+                    {
+                        click(DeathScreen.SummaryTitle);
+                        sent++;
+                        Check(Pump(() => server.Count >= sent, 5000), what + ": posted when the Death Summary is opened");
+                        Pump(() => false, 250);  // a late duplicate would show up by now
+                        Equal(sent, server.Count, what + ": one message");
+                        Check(server.Last.Method == "POST" && server.Last.Part("files[0]") != null, what + ": with the screenshot");
+                        says(what, name, where, level);
+                        Check(Pump(() => dd.Status == "Posted with the Death Summary", 2000), what + ": status " + dd.Status);
+                        Check(engine.Armed == null && !engine.HookInstalled, what + ": not watched any more");
+                    };
+
+                    // 1. A character made while the app runs. Its first death: a new character of yours (a
+                    // guess, as nothing else is known about it), said so, saved, and held until the death
+                    // ends: then posted as text, with its class and level from the level-up line, and the area.
+                    int savesBefore = saves;
+                    feed(enter(1, "G1_1", "Clearfell") + P + ": Fresh_One (Mercenary) is now level 2\n" + P + ": Fresh_One has been slain.\n");
+                    Death fresh = last();
+                    Equal("Fresh_One", fresh.Character, "the new character's death is listed");
+                    Check(s.IsMine("Fresh_One") && s.IsAutoAdded("Fresh_One") && !s.IsSure("Fresh_One") && !s.IsOther("Fresh_One"), "Fresh_One: a new character of yours, a guess");
+                    Check(fresh.JustAdded && fresh.Number == 1, "its first death, the first this session");
+                    Equal(1, told("Fresh_One"), "\"New character Fresh_One\" is said");
+                    Equal(1, notices.Count, "and nothing else");
+                    Check(saves > savesBefore && Settings.Load(cfg).IsAutoAdded("Fresh_One"), "saved at once, as a guess");
+                    held(fresh, "Fresh_One's first death");
+                    feed(town());
+                    postedText(fresh, "Fresh_One's first death, ended by an area change", "Fresh_One", inArea("Clearfell", 1), "2 Mercenary");
+
+                    // 1b. Another new character, its first death posted with its Death Summary screenshot.
+                    feed(town() + enter(1, "G1_1", "Clearfell") + P + ": Newer_Two (Sorceress) is now level 3\n" + P + ": Newer_Two has been slain.\n");
+                    Death newer = last();
+                    Check(newer.Character == "Newer_Two" && newer.JustAdded && s.IsAutoAdded("Newer_Two") && !s.IsOther("Newer_Two"), "Newer_Two: a new character of yours, a guess");
+                    Equal(1, told("Newer_Two"), "\"New character Newer_Two\" is said");
+                    held(newer, "Newer_Two's first death");
+                    click(DeathScreen.YouHaveDied);
+                    Check(engine.Armed == newer && newer.TextHeld, "a click that wasn't on the Death Summary button: still held");
+                    postedPicture(newer, "Newer_Two's first death, Death Summary opened", "Newer_Two", inArea("Clearfell", 1), "3 Sorceress");
+                    Equal(2, notices.Count, "two notices so far, one per new character");
+
+                    // 2. Fresh_One's later deaths: posted the same way, with no second "new character" notice.
+                    int noticesBefore = notices.Count;
+                    // Newer_Two's death ends with the area change on its own: already posted, so nothing more.
+                    feed(town());
+                    Pump(() => false, 250);
+                    Equal(sent, server.Count, "Newer_Two's death isn't posted again when it ends");
+                    feed(enter(3, "G1_3", "Grelwood") + P + ": Fresh_One has been slain.\n");
+                    Death fresh2 = last();
+                    Check(fresh2.Character == "Fresh_One" && !fresh2.JustAdded && fresh2.Number == 3, "Fresh_One's second death: not new any more, death 3 this session");
+                    held(fresh2, "Fresh_One's second death");
+                    click(DeathScreen.YouHaveDied);
+                    Equal(sent, server.Count, "still on the death screen: nothing posted");
+                    click(null);  // Resurrect at checkpoint: neither text on screen
+                    postedTextAs(fresh2, "Fresh_One's second death, resurrected without the Death Summary", "Fresh_One", inArea("Grelwood", 3), "2 Mercenary", Engine.ResurrectedStatus);
+                    // Again in the same area (resurrected at the checkpoint, no loading screen).
+                    feed(P + ": Fresh_One has been slain.\n");
+                    Death fresh3 = last();
+                    Check(fresh3.Character == "Fresh_One" && !fresh3.JustAdded && fresh3.Number == 4, "Fresh_One's third death");
+                    held(fresh3, "Fresh_One's third death");
+                    postedPicture(fresh3, "Fresh_One's third death, Death Summary opened", "Fresh_One", inArea("Grelwood", 3), "2 Mercenary");
+                    // Levels later, in another area: ended by the game restarting.
+                    feed(town() + enter(4, "G1_4", "Red Vale") + P + ": Fresh_One (Mercenary) is now level 5\n" + P + ": Fresh_One has been slain.\n");
+                    Death fresh4 = last();
+                    Check(fresh4.Character == "Fresh_One" && !fresh4.JustAdded && fresh4.Number == 5, "Fresh_One's fourth death");
+                    held(fresh4, "Fresh_One's fourth death");
+                    feed("2026/12/02 18:00:00 ***** LOG FILE OPENING *****\n");
+                    postedText(fresh4, "Fresh_One's fourth death, ended by the game restarting", "Fresh_One", inArea("Red Vale", 4), "5 Mercenary");
+                    Equal(noticesBefore, notices.Count, "no second \"new character\" notice, nor anything else said");
+                    Equal(1, told("Fresh_One"), "Fresh_One was said to be new once");
+                    Check(s.IsMine("Fresh_One") && s.IsAutoAdded("Fresh_One") && !s.IsOther("Fresh_One"), "Fresh_One: still yours, still a guess");
+
+                    // 3. A quest reward before the first death makes a new character surely yours: its first
+                    // death is posted with no "new character" guess.
+                    feed(town() + enter(1, "G1_1", "Clearfell") + P + ": Quester (Ranger) is now level 2\n" + P + ": Quester has received +10% to [Resistances|Cold Resistance].\n");
+                    Check(s.IsSure("Quester") && !s.IsAutoAdded("Quester") && !s.IsOther("Quester"), "a quest reward: Quester is surely yours before it ever died");
+                    Check(Settings.Load(cfg).IsSure("Quester"), "and that's saved");
+                    feed(P + ": Quester has been slain.\n");
+                    Death quester = last();
+                    Check(quester.Character == "Quester" && !quester.JustAdded && quester.Number == 1, "Quester's first death: not a guess, the first death since the game started");
+                    Equal(noticesBefore, notices.Count, "no \"new character\" notice for it");
+                    Equal(0, told("Quester"), "not said to be new");
+                    held(quester, "Quester's first death");
+                    feed(town());
+                    postedText(quester, "Quester's first death", "Quester", inArea("Clearfell", 1), "2 Ranger");
+
+                    // A reward after the first death turns the guess into sure; what was posted stays posted.
+                    feed(town() + enter(2, "G1_2", "Mud Burrow") + P + ": Later_Sure (Witch) is now level 4\n" + P + ": Later_Sure has been slain.\n");
+                    Death later = last();
+                    Check(later.Character == "Later_Sure" && later.JustAdded && s.IsAutoAdded("Later_Sure"), "Later_Sure's first death: a new character, a guess");
+                    Equal(1, told("Later_Sure"), "\"New character Later_Sure\" is said");
+                    held(later, "Later_Sure's first death");
+                    click(null);  // resurrected at the checkpoint
+                    postedTextAs(later, "Later_Sure's first death, resurrected", "Later_Sure", inArea("Mud Burrow", 2), "4 Witch", Engine.ResurrectedStatus);
+                    feed(P + ": Later_Sure has received +1 [Charm] Slot.\n");
+                    Check(s.IsSure("Later_Sure") && !s.IsAutoAdded("Later_Sure") && !s.IsOther("Later_Sure"), "the reward turns Later_Sure's guess into sure");
+                    Check(Settings.Load(cfg).IsSure("Later_Sure") && !Settings.Load(cfg).IsAutoAdded("Later_Sure"), "and that's saved");
+                    Check(later.Owner == DeathOwner.Mine && !later.Retracted && later.Status == Engine.ResurrectedStatus, "its posted death stays posted: " + later.Status);
+                    feed(P + ": Later_Sure has been slain.\n");
+                    Death later2 = last();
+                    Check(later2.Character == "Later_Sure" && !later2.JustAdded, "Later_Sure's second death");
+                    held(later2, "Later_Sure's second death");
+                    postedPicture(later2, "Later_Sure's second death, Death Summary opened", "Later_Sure", inArea("Mud Burrow", 2), "4 Witch");
+                    Equal(1, told("Later_Sure"), "Later_Sure was said to be new once");
+                    Equal(noticesBefore + 1, notices.Count, "only Later_Sure was said to be new");
+                    Equal(0, server.DeletedCount, "nothing taken back from Discord");
+
+                    // The most common real case: a new character, still a guess, dies twice in its first
+                    // area (resurrected at the checkpoint, no loading screen between). The second death is
+                    // yours too, with no second notice, held and posted once.
+                    noticesBefore = notices.Count;
+                    feed(town() + enter(1, "G1_1", "Clearfell") + P + ": Twice_New (Monk) is now level 2\n" + P + ": Twice_New has been slain.\n");
+                    Death twice = last();
+                    Check(twice.Character == "Twice_New" && twice.JustAdded, "Twice_New's first death: a new character");
+                    Check(s.IsMine("Twice_New") && s.IsAutoAdded("Twice_New") && !s.IsSure("Twice_New") && !s.IsOther("Twice_New"), "Twice_New: yours, a guess");
+                    Equal(1, told("Twice_New"), "\"New character Twice_New\" is said");
+                    Equal(noticesBefore + 1, notices.Count, "and nothing else");
+                    held(twice, "Twice_New's first death");
+                    click(null);  // resurrected at the checkpoint
+                    postedTextAs(twice, "Twice_New's first death, resurrected", "Twice_New", inArea("Clearfell", 1), "2 Monk", Engine.ResurrectedStatus);
+                    feed(P + ": Twice_New has been slain.\n");  // the same area: no loading screen
+                    Death twice2 = last();
+                    Check(twice2 != twice && twice2.Character == "Twice_New" && twice2.Owner == DeathOwner.Mine && !twice2.JustAdded, "Twice_New's second death in its first area: yours, not new");
+                    Equal(twice.Number + 1, twice2.Number, "counted as your next death");
+                    Check(s.IsMine("Twice_New") && s.IsAutoAdded("Twice_New") && !s.IsSure("Twice_New") && !s.IsOther("Twice_New"), "Twice_New: still yours, still a guess");
+                    Equal(1, told("Twice_New"), "no second \"new character\" notice");
+                    Equal(noticesBefore + 1, notices.Count, "nor anything else said");
+                    held(twice2, "Twice_New's second death");
+                    postedPicture(twice2, "Twice_New's second death, Death Summary opened", "Twice_New", inArea("Clearfell", 1), "2 Monk");
+                    Check(twice.Owner == DeathOwner.Mine && !twice.Retracted && twice.Status == Engine.ResurrectedStatus, "its first death stays posted: " + twice.Status);
+                    Equal(0, server.DeletedCount, "nothing taken back from Discord");
+
+                    // 4. Switching between the character you had and the new ones, with the loading screen
+                    // the game requires between them: all posted, none taken for another player.
+                    noticesBefore = notices.Count;
+                    feed(town() + enter(60, "MapDecay", "Decay") + P + ": Old_Hero (Warrior) is now level 61\n" + P + ": Old_Hero has been slain.\n");
+                    Death old1 = last();
+                    Check(old1.Character == "Old_Hero" && !old1.JustAdded && s.IsSure("Old_Hero"), "Old_Hero's death: the character you had");
+                    held(old1, "Old_Hero's death");
+                    feed(enter(60, "HideoutFelled", "Felled Hideout"));
+                    postedText(old1, "Old_Hero's death", "Old_Hero", inArea("Decay", 60), "61 Warrior");
+                    // Old_Hero dies, and with its death screen up you log out and play a new character: its
+                    // first loading screen ends Old_Hero's death, and the new one's death is its own.
+                    feed(enter(60, "MapDecay", "Decay") + P + ": Old_Hero has been slain.\n");
+                    Death old2 = last();
+                    held(old2, "Old_Hero's death just before the switch");
+                    feed(enter(1, "G1_1", "Clearfell"));
+                    postedText(old2, "Old_Hero's death, ended by the new character's loading screen", "Old_Hero", inArea("Decay", 60), "61 Warrior");
+                    feed(P + ": Switch_New has been slain.\n");
+                    Death sw = last();
+                    Check(sw.Character == "Switch_New" && sw.Owner == DeathOwner.Mine && sw.JustAdded, "the new character dies right after Old_Hero died in the area before: yours, not unsure");
+                    Check(s.IsMine("Switch_New") && s.IsAutoAdded("Switch_New") && !s.IsOther("Switch_New"), "Switch_New: a new character of yours, a guess");
+                    Equal(1, told("Switch_New"), "\"New character Switch_New\" is said");
+                    held(sw, "Switch_New's first death");
+                    // And back: Old_Hero logs in (a loading screen) with Switch_New's death screen up, and dies.
+                    feed(enter(60, "MapDecay", "Decay"));
+                    postedText(sw, "Switch_New's death, ended by Old_Hero's loading screen", "Switch_New", inArea("Clearfell", 1), null);
+                    feed(P + ": Old_Hero has been slain.\n");
+                    Death old3 = last();
+                    held(old3, "Old_Hero's death right after the switch back");
+                    Check(s.IsMine("Switch_New") && s.IsAutoAdded("Switch_New") && !s.IsOther("Switch_New"), "Switch_New, which died in the area before, isn't taken for another player");
+                    Check(sw.Owner == DeathOwner.Mine && !sw.Retracted && sw.Status == "Posted", "and its death stays posted: " + sw.Status);
+                    // Switching through a game restart: Fresh_One plays after the game is started again.
+                    feed("2026/12/02 18:30:00 ***** LOG FILE OPENING *****\n");
+                    postedText(old3, "Old_Hero's death, ended by the game restarting", "Old_Hero", inArea("Decay", 60), "61 Warrior");
+                    feed(town() + enter(3, "G1_3", "Grelwood") + P + ": Fresh_One has been slain.\n");
+                    Death fresh5 = last();
+                    Check(fresh5.Character == "Fresh_One" && !fresh5.JustAdded && fresh5.Number == 1, "Fresh_One's death after the restart: the first this session");
+                    held(fresh5, "Fresh_One's death after switching back");
+                    feed(town());
+                    postedText(fresh5, "Fresh_One's death after switching back", "Fresh_One", inArea("Grelwood", 3), "5 Mercenary");
+                    Equal(noticesBefore + 1, notices.Count, "only Switch_New was said to be new");
+                    Check(s.IsSure("Old_Hero") && s.IsAutoAdded("Fresh_One") && s.IsAutoAdded("Newer_Two") && s.IsAutoAdded("Switch_New") && s.IsSure("Quester") && s.IsSure("Later_Sure"), "everyone is still yours, as sure or as a guess");
+                    Equal(0, s.OtherPlayers.Count, "no other players");
+                    Equal(0, server.DeletedCount, "nothing taken back from Discord");
+
+                    // 4b. A new character whose name contains the one you had (Old_Hero_II after Old_Hero):
+                    // a separate new character of yours (a guess, said once, posted once), and Old_Hero is
+                    // untouched.
+                    noticesBefore = notices.Count;
+                    int charsBeforeHeir = s.Characters.Count, autoBeforeHeir = s.AutoAdded.Count;
+                    feed(town() + enter(60, "MapDecay", "Decay") + P + ": Old_Hero has been slain.\n");
+                    Death oldBeforeHeir = last();
+                    held(oldBeforeHeir, "Old_Hero's death before Old_Hero_II is made");
+                    feed(enter(1, "G1_1", "Clearfell"));  // you log out and play Old_Hero_II: its first loading screen
+                    postedText(oldBeforeHeir, "Old_Hero's death, ended by Old_Hero_II's loading screen", "Old_Hero", inArea("Decay", 60), "61 Warrior");
+                    feed(P + ": Old_Hero_II (Warrior) is now level 2\n" + P + ": Old_Hero_II has been slain.\n");
+                    Death heir = last();
+                    Check(heir.Character == "Old_Hero_II" && heir.Owner == DeathOwner.Mine && heir.JustAdded, "Old_Hero_II's first death: under its own name, a new character");
+                    Check(s.IsMine("Old_Hero_II") && s.IsAutoAdded("Old_Hero_II") && !s.IsSure("Old_Hero_II") && !s.IsOther("Old_Hero_II"), "Old_Hero_II: yours, a guess");
+                    Equal(1, told("Old_Hero_II"), "\"New character Old_Hero_II\" is said");
+                    Equal(noticesBefore + 1, notices.Count, "and nothing else");
+                    Equal(charsBeforeHeir + 1, s.Characters.Count, "one more character");
+                    Equal(autoBeforeHeir + 1, s.AutoAdded.Count, "one more guess");
+                    held(heir, "Old_Hero_II's first death");
+                    feed(town());
+                    postedText(heir, "Old_Hero_II's first death, ended by an area change", "Old_Hero_II", inArea("Clearfell", 1), "2 Warrior");
+                    // Old_Hero is untouched: still surely yours, its deaths its own, at its own level.
+                    Check(s.IsSure("Old_Hero") && !s.IsAutoAdded("Old_Hero") && !s.IsOther("Old_Hero"), "Old_Hero: still surely yours");
+                    feed(enter(60, "MapDecay", "Decay") + P + ": Old_Hero has been slain.\n");
+                    Death oldAfterHeir = last();
+                    Check(oldAfterHeir.Character == "Old_Hero" && !oldAfterHeir.JustAdded, "Old_Hero's death after Old_Hero_II's: Old_Hero's, not new");
+                    held(oldAfterHeir, "Old_Hero's death after Old_Hero_II's");
+                    postedPicture(oldAfterHeir, "Old_Hero's death after Old_Hero_II's, Death Summary opened", "Old_Hero", inArea("Decay", 60), "61 Warrior");
+                    Check(!server.Last.BodyText.Contains("Old_Hero_II"), "and doesn't name Old_Hero_II");
+                    Check(s.IsSure("Old_Hero") && !s.IsAutoAdded("Old_Hero") && s.IsAutoAdded("Old_Hero_II") && !s.IsSure("Old_Hero_II"), "two characters: Old_Hero sure, Old_Hero_II a guess");
+                    Equal(1, told("Old_Hero_II"), "Old_Hero_II was said to be new once");
+                    Equal(0, told("Old_Hero"), "Old_Hero was never said to be new");
+                    Equal(noticesBefore + 1, notices.Count, "nothing more said");
+                    Equal(charsBeforeHeir + 1, s.Characters.Count, "still one more character");
+                    Equal(0, s.OtherPlayers.Count, "no other players");
+                    Equal(0, server.DeletedCount, "nothing taken back from Discord");
+
+                    // 6. Many new characters over time, each in its own area: all posted, the list grows.
+                    int charsBefore = s.Characters.Count, autoBefore = s.AutoAdded.Count;
+                    noticesBefore = notices.Count;
+                    string[] areas = { "Vastiri Outskirts", "Traitors Passage", "Halani Gates", "Keth", "Valley of the Titans" };
+                    var rookies = new List<Death>();
+                    for (int i = 1; i <= 5; i++)
+                    {
+                        string rookie = "Rookie_" + i;
+                        string where = inArea(areas[i - 1], 20 + i);
+                        string level = (10 + i) + " Monk";
+                        feed(town() + enter(20 + i, "G2_" + i, areas[i - 1]) + P + ": " + rookie + " (Monk) is now level " + (10 + i) + "\n" + P + ": " + rookie + " has been slain.\n");
+                        Death rk = last();
+                        rookies.Add(rk);
+                        Check(rk.Character == rookie && rk.JustAdded && s.IsAutoAdded(rookie) && !s.IsOther(rookie), rookie + ": a new character of yours, a guess");
+                        Equal(1, told(rookie), "\"New character " + rookie + "\" is said");
+                        Equal(charsBefore + i, s.Characters.Count, "the list grows with " + rookie);
+                        held(rk, rookie + "'s first death");
+                        if (i % 2 == 0) postedPicture(rk, rookie + "'s first death, Death Summary opened", rookie, where, level);
+                        else
+                        {
+                            feed(town());
+                            postedText(rk, rookie + "'s first death, ended by an area change", rookie, where, level);
+                        }
+                    }
+                    Equal(noticesBefore + 5, notices.Count, "five notices, one per new character");
+                    Equal(charsBefore + 5, s.Characters.Count, "five more characters");
+                    Equal(autoBefore + 5, s.AutoAdded.Count, "all five are guesses");
+                    Equal(0, s.OtherPlayers.Count, "still no other players");
+                    Check(rookies.TrueForAll(r => r.Owner == DeathOwner.Mine && !r.Retracted), "all five deaths are yours");
+                    // Nothing else breaks: the characters from before are still posted, the new ones kept.
+                    feed(town() + enter(60, "MapDecay", "Decay") + P + ": Old_Hero has been slain.\n");
+                    Death old4 = last();
+                    held(old4, "Old_Hero's death after the five new characters");
+                    feed(enter(60, "HideoutFelled", "Felled Hideout"));
+                    postedText(old4, "Old_Hero's death after the five new characters", "Old_Hero", inArea("Decay", 60), "61 Warrior");
+                    feed(town() + enter(4, "G1_4", "Red Vale") + P + ": Newer_Two has been slain.\n");
+                    Death newer2 = last();
+                    held(newer2, "Newer_Two's second death");
+                    feed(town());
+                    postedText(newer2, "Newer_Two's second death", "Newer_Two", inArea("Red Vale", 4), "3 Sorceress");
+                    Check(rookies.TrueForAll(r => s.IsAutoAdded(r.Character)), "the new characters are kept");
+                    Equal(noticesBefore + 5, notices.Count, "nothing more said");
+                    Equal(0, server.DeletedCount, "nothing taken back from Discord");
+                    Check(engine.LastError == null, "no problem shown: " + engine.LastError);
+                    Equal("Watching for deaths", engine.Headline, "headline");
+                    Check(engine.Deaths.TrueForAll(r => r.Owner == DeathOwner.Mine && !r.Retracted && !r.Earlier), "every death listed is yours");
+
+                    // 5. Saved: config.json, written on the engine's SettingsChanged as the tray app does, has
+                    // the new characters as they are (guesses, sure ones), and a new Engine on the same log
+                    // (the app started again) keeps them.
+                    Settings saved = Settings.Load(cfg);
+                    Equal(string.Join(",", s.Characters.ToArray()), string.Join(",", saved.Characters.ToArray()), "saved: your characters");
+                    Equal(string.Join(",", s.AutoAdded.ToArray()), string.Join(",", saved.AutoAdded.ToArray()), "saved: which ones are guesses");
+                    Equal(13, saved.Characters.Count, "saved: Old_Hero and the 12 new characters");
+                    Equal(10, saved.AutoAdded.Count, "saved: 10 of them guesses");
+                    Equal(0, saved.OtherPlayers.Count, "saved: no other players");
+                    Equal(log, saved.HistoryRead, "saved: the log's history was read");
+                    Check(saved.IsSure("Old_Hero") && saved.IsSure("Quester") && saved.IsSure("Later_Sure"), "saved: the sure ones are sure");
+                    Check(saved.IsAutoAdded("Fresh_One") && saved.IsAutoAdded("Newer_Two") && saved.IsAutoAdded("Switch_New") && saved.IsAutoAdded("Twice_New") && saved.IsAutoAdded("Old_Hero_II") && saved.IsAutoAdded("Rookie_1") && saved.IsAutoAdded("Rookie_5"), "saved: the guesses are guesses");
+                    string savedMine = string.Join(",", saved.Characters.ToArray()), savedAuto = string.Join(",", saved.AutoAdded.ToArray());
+                    engine.Dispose();  // quitting
+                    Pump(() => false, 100);
+                    Equal(sent, server.Count, "quitting posts nothing");
+                    int savesAtStart = saves;
+                    Settings s2 = Settings.Load(cfg);
+                    engine = make(s2);
+                    engine.Start();
+                    Check(Pump(() => !engine.Priming && engine.LogPath != null, 3000), "the app started again: primed");
+                    Equal(savesAtStart, saves, "reading the same log again changes nothing to save");
+                    Equal(savedMine, string.Join(",", s2.Characters.ToArray()), "after the restart: the same characters");
+                    Equal(savedAuto, string.Join(",", s2.AutoAdded.ToArray()), "after the restart: the same guesses");
+                    Equal(0, s2.OtherPlayers.Count, "after the restart: no other players");
+                    Equal(Engine.EarlierShown, engine.Deaths.Count, "the last deaths are listed");
+                    Check(engine.Deaths.TrueForAll(r => r.Earlier && r.Owner == DeathOwner.Mine && r.Status == "Before the app started"), "as yours, from before the app started");
+                    Pump(() => false, 250);
+                    Equal(sent, server.Count, "and not posted");
+                    noticesBefore = notices.Count;
+                    // The guess dies again: known, posted, no notice.
+                    feed(town() + enter(3, "G1_3", "Grelwood") + P + ": Fresh_One has been slain.\n");
+                    Death again = last();
+                    Check(again.Character == "Fresh_One" && !again.JustAdded && !again.Earlier, "Fresh_One dies after the restart: known, not new");
+                    held(again, "Fresh_One's death after the restart");
+                    feed(town());
+                    postedText(again, "Fresh_One's death after the restart", "Fresh_One", inArea("Grelwood", 3), "5 Mercenary");
+                    Check(s2.IsMine("Fresh_One") && s2.IsAutoAdded("Fresh_One"), "still yours, still a guess");
+                    // The one made sure by a reward: still sure.
+                    feed(town() + enter(2, "G1_2", "Mud Burrow") + P + ": Later_Sure has been slain.\n");
+                    Death later3 = last();
+                    Check(later3.Character == "Later_Sure" && !later3.JustAdded, "Later_Sure dies after the restart: known");
+                    held(later3, "Later_Sure's death after the restart");
+                    postedPicture(later3, "Later_Sure's death after the restart, Death Summary opened", "Later_Sure", inArea("Mud Burrow", 2), "4 Witch");
+                    Check(s2.IsSure("Later_Sure"), "still sure");
+                    Equal(noticesBefore, notices.Count, "no notice for characters known from before the restart");
+                    Equal(1, told("Fresh_One"), "Fresh_One was said to be new once, over both runs");
+                    // A character made after the restart: new, as before.
+                    feed(town() + enter(5, "G1_5", "Ogham Farmlands") + P + ": Brand_New (Huntress) is now level 6\n" + P + ": Brand_New has been slain.\n");
+                    Death brand = last();
+                    Check(brand.Character == "Brand_New" && brand.JustAdded && s2.IsAutoAdded("Brand_New") && !s2.IsOther("Brand_New"), "Brand_New: a new character of yours, a guess");
+                    Equal(1, told("Brand_New"), "\"New character Brand_New\" is said");
+                    Check(Settings.Load(cfg).IsAutoAdded("Brand_New"), "and saved");
+                    held(brand, "Brand_New's first death");
+                    // Quitting while Brand_New's first death is still held: it's posted as text before
+                    // quitting finishes, once, and Brand_New stays saved as a guess of yours.
+                    int savesAtQuit = saves;
+                    server.DelayMs = 600;  // Discord is slow to answer
+                    engine.Dispose();  // quitting
+                    server.DelayMs = 0;
+                    Check(brand.MessageId != null, "quitting: Discord's answer is waited for");
+                    sent++;
+                    Equal(sent, server.Count, "quitting: Brand_New's held death is sent before quitting finishes");
+                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null, "Brand_New's first death, quitting: as text");
+                    says("Brand_New's first death, quitting", "Brand_New", inArea("Ogham Farmlands", 5), "6 Huntress");
+                    Check(engine.Armed == null && !engine.HookInstalled, "Brand_New's first death, quitting: not watched any more");
+                    Check(Pump(() => brand.Status == "Posted", 2000), "Brand_New's first death, quitting: status " + brand.Status);
+                    Pump(() => false, 250);
+                    Equal(sent, server.Count, "Brand_New's first death, quitting: one message");
+                    Equal(savesAtQuit, saves, "quitting changes nothing to save");
+                    Settings afterQuit = Settings.Load(cfg);
+                    Check(afterQuit.IsMine("Brand_New") && afterQuit.IsAutoAdded("Brand_New") && !afterQuit.IsSure("Brand_New") && !afterQuit.IsOther("Brand_New"), "saved after quitting: Brand_New is a guess of yours");
+                    Equal(string.Join(",", s2.Characters.ToArray()), string.Join(",", afterQuit.Characters.ToArray()), "saved after quitting: your characters");
+                    Equal(string.Join(",", s2.AutoAdded.ToArray()), string.Join(",", afterQuit.AutoAdded.ToArray()), "saved after quitting: which ones are guesses");
+                    Equal(14, afterQuit.Characters.Count, "saved after quitting: 14 characters now");
+                    Equal(11, afterQuit.AutoAdded.Count, "saved after quitting: 11 of them guesses");
+                    Equal(0, afterQuit.OtherPlayers.Count, "saved after quitting: no other players");
+                    Equal(14, s2.Characters.Count, "14 characters now");
+                    Equal(0, s2.OtherPlayers.Count, "no other players");
+                    Equal(0, server.DeletedCount, "nothing taken back from Discord");
+                }
+                finally
+                {
+                    first.Dispose();
+                    engine.Dispose();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Characters made while the app wasn't running (or after the game restarted, or in another
+        /// install's log): each is recognised, and its deaths after the start are posted once the
+        /// death ends. There's no game window here, so no click can count: a loading screen in the
+        /// log ends each death. config.json is only written when the engine says the settings
+        /// changed (as in the app), and each start reads it back.
+        /// </summary>
+        static void TestFutureAcrossRestarts()
+        {
+            using (var server = new MockDiscord())
+            using (var ui = new Control())
+            {
+                IntPtr force = ui.Handle;
+                string dir = Path.Combine(root, "future-restarts");
+                Directory.CreateDirectory(dir);
+                string cfg = Path.Combine(dir, "config.json");
+                string webhook = server.Url + "/api/webhooks/7/future";
+                var notes = new List<string>();
+                int seed = 0;
+                // As the setup leaves it. historyRead: as an earlier version left it, having read the
+                // log's history (without saying how far).
+                Func<string, bool, Settings> install = (path, historyRead) =>
+                {
+                    var st = new Settings();
+                    st.WebhookUrl = webhook;
+                    st.Characters.Add("Hero");
+                    st.LogPath = path;
+                    if (historyRead) st.HistoryRead = path;
+                    st.Save(cfg);
+                    return Settings.Load(cfg);
+                };
+                // Starting again: the settings as the app last saved them.
+                Func<Settings> load = () => Settings.Load(cfg);
+                Func<Settings, Func<string>, Engine> startApp = (st, detect) =>
+                {
+                    if (detect == null) detect = () => null;
+                    var e = new Engine(st, ui);
+                    e.FindGameWindow = () => IntPtr.Zero;  // no game window: no real click can count
+                    OneWindow(e);  // nor any real one
+                    e.DetectLog = detect;
+                    e.DeathAnimationMs = 0;
+                    e.Notify += (m, error) => notes.Add(m);
+                    e.SettingsChanged += () => st.Save(cfg);  // as the app does
+                    e.ReadToChanged += () => Settings.SaveReadTo(cfg, st);  // and at quitting
+                    e.Start();
+                    return e;
+                };
+                // The Settings tab's Save: the settings are saved, then applied.
+                Action<Engine, Settings> userSaves = (e, st) =>
+                {
+                    st.Save(cfg);
+                    e.ApplySettings(st);
+                };
+                Func<Engine, bool> primed = e => Pump(() => !e.Priming && e.LogPath != null, 10000);
+                Func<Engine, Death> lastDeath = e => e.Deaths.Count > 0 ? e.Deaths[e.Deaths.Count - 1] : null;
+                Func<Death, string> status = d => d == null ? "(no death)" : d.Status;
+                Action quiet = () => Pump(() => false, 300);
+                Func<string, string> newChar = n => "New character " + n + ": its deaths are posted from now on.";
+                Action<string[], string> notesAre = (expected, what) => Equal(string.Join(" | ", expected), string.Join(" | ", notes.ToArray()), what);
+                Func<int, string> sentText = i =>
+                {
+                    List<MockDiscord.Req> all = server.All;
+                    return i >= 0 && i < all.Count ? all[i].BodyText : "";
+                };
+                // How many times the app log says the game log's history was read since a mark.
+                Func<string> mark = AppLogMark;
+                Func<string, int> historyReads = HistoryReadsSince;
+                Func<string, string> opening = when => when + " ***** LOG FILE OPENING *****\n";
+                Func<int, string, string> area = (lvl, code) => D + "Generating level " + lvl + " area \"" + code + "\" with seed " + (++seed) + "\n";
+                Func<string, string> line = text => P + ": " + text + "\n";
+                // More log than is read at each start (Engine.PrimeBytes), with nothing in it about anyone.
+                Func<string> filler = () =>
+                {
+                    var f = new StringBuilder();
+                    string junk = D + "[STREAMLINE] frame pacing sample, nothing about any character\n";
+                    while (f.Length < Engine.PrimeBytes + 100000) f.Append(junk);
+                    return f.ToString();
+                };
+
+                // 1. Made while the app was off, and died then: that death is listed, never posted.
+                // Its first death after the start makes it a new character, posted once the death ends.
+                {
+                    string log = Path.Combine(dir, "s1-client.txt");
+                    File.WriteAllText(log, opening("2026/12/01 20:00:00") + area(40, "G2_1") + line("Hero (Mercenary) is now level 40") + line("Hero has received +1 [Charm] Slot."));
+                    Settings s = install(log, false);
+                    string m = mark();
+                    Engine e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "1: an earlier run follows the log");
+                        Equal(log, load().HistoryRead, "1: it read the log's history, and saved that at once");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    s = load();
+                    Equal(log, s.HistoryRead, "1: the earlier run read the log's history");
+                    Equal(1, historyReads(m), "1: once");
+                    Equal(new FileInfo(log).Length, s.HistoryReadTo, "1: and saved how far it read the log");
+                    // The app is off: the game starts again, a new character is made, and dies.
+                    Append(log, opening("2026/12/02 16:39:41") + area(1, "G1_1") + line("Fresh_One (Witch) is now level 2") + line("Fresh_One has been slain."));
+                    notes.Clear();
+                    int n0 = server.Count;
+                    e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "1: primed");
+                        List<Death> earlier = e.Deaths.FindAll(x => x.Character == "Fresh_One");
+                        Check(earlier.Count == 1 && earlier[0].Earlier && earlier[0].Status == "Before the app started",
+                            "1: its death before the start is listed as before the app started: " + earlier.Count + " " + (earlier.Count > 0 ? earlier[0].Status : ""));
+                        Check(!s.IsMine("Fresh_One") && !s.IsOther("Fresh_One"), "1: a name that only died before the start is left for later");
+                        Equal(1, e.SessionDeaths, "1: that death counts in this game session");
+                        quiet();
+                        Equal(n0, server.Count, "1: nothing posted at the start");
+                        notesAre(new string[0], "1: no notice at the start");
+                        // It dies again in the same area (back at the checkpoint: no loading screen).
+                        Append(log, line("Fresh_One has been slain."));
+                        e.PollNow();
+                        Death d = lastDeath(e);
+                        // (Not JustAdded: as with the app running, it's its second death seen in this area.)
+                        Check(d != null && d.Character == "Fresh_One" && !d.Earlier && d.Owner == DeathOwner.Mine && !d.JustAdded, "1: its first death after the start is yours");
+                        Check(s.IsMine("Fresh_One") && s.IsAutoAdded("Fresh_One") && !s.IsOther("Fresh_One"), "1: added as a new character");
+                        notesAre(new[] { newChar("Fresh_One") }, "1: the new character is announced");
+                        Check(load().IsAutoAdded("Fresh_One"), "1: and saved at once");
+                        Equal(2, d != null ? d.Number : -1, "1: death 2 of this game session");
+                        Check(d != null && e.Armed == d && d.Status == Engine.WaitingStatus, "1: held while its death screen is watched: " + status(d));
+                        quiet();
+                        Equal(n0, server.Count, "1: not posted before the death ends");
+                        Append(log, area(1, "G1_1"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n0 + 1, 5000), "1: posted once the death ends (a loading screen)");
+                        quiet();
+                        Equal(n0 + 1, server.Count, "1: one message");
+                        Check(sentText(n0).Contains("Fresh_One has been slain") && sentText(n0).Contains("Level 2 Witch"), "1: Fresh_One's death, with its level from before the start");
+                        Check(d != null && Pump(() => d.Status == "Posted", 2000), "1: status: " + status(d));
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    // Started once more: still yours, posted without another notice.
+                    s = load();
+                    Check(s.IsMine("Fresh_One") && s.IsAutoAdded("Fresh_One") && !s.IsOther("Fresh_One"), "1: still one of your characters after the next restart");
+                    notes.Clear();
+                    e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "1: primed again");
+                        Append(log, line("Fresh_One has been slain.") + area(2, "G1_2"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n0 + 2, 5000), "1: its next death is posted");
+                        quiet();
+                        Equal(n0 + 2, server.Count, "1: once");
+                        Check(sentText(n0 + 1).Contains("Fresh_One has been slain"), "1: Fresh_One's death");
+                        notesAre(new string[0], "1: no new-character notice the second time");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                }
+
+                // 3. The history was read by an earlier run. A character made afterwards, only in the
+                // newer part of the log, is still recognised at its first death after the start. 3b:
+                // what was written while the app was off further back than the end read at the start
+                // (more than Engine.PrimeBytes before the end of the log) is learned too.
+                {
+                    string log = Path.Combine(dir, "s3-client.txt");
+                    File.WriteAllText(log, opening("2026/12/01 08:00:00") + area(40, "G2_1") + line("Hero (Mercenary) is now level 40") + line("Old_Pal has joined the area."));
+                    Settings s = install(log, false);
+                    Engine e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "3: an earlier run follows the log");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    s = load();
+                    Equal(log, s.HistoryRead, "3: the earlier run read the log's history");
+                    Check(s.IsOther("Old_Pal"), "3: and learned from it");
+                    Equal(new FileInfo(log).Length, s.HistoryReadTo, "3: and saved how far it read the log");
+                    // The app is off: right away Gap_Friend joins the area (the line just after the end
+                    // read). Then a long session: Gap_Char is made and gets a quest reward; more than
+                    // 4 MB of log later, Later_Char is made, levels up and dies.
+                    Append(log, line("Gap_Friend has joined the area.")
+                        + opening("2026/12/01 10:00:00") + area(1, "G1_1") + line("Gap_Char (Druid) is now level 2") + line("Gap_Char has received +1 [Charm] Slot.")
+                        + filler()
+                        + opening("2026/12/02 16:39:41") + area(2, "G1_2") + line("Later_Char (Ranger) is now level 4") + line("Later_Char has been slain.") + area(3, "G1_3"));
+                    notes.Clear();
+                    int n0 = server.Count;
+                    string m = mark();
+                    e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "3: primed");
+                        Equal(0, historyReads(m), "3: the log's history isn't read again");
+                        Check(s.IsSure("Gap_Char"), "3b: a quest reward since the last run, more than " + Engine.PrimeBytes + " bytes before the end of the log, makes Gap_Char surely yours (it's "
+                            + (s.IsOther("Gap_Char") ? "another player" : s.IsMine("Gap_Char") ? "a guess" : "unknown") + ")");
+                        Check(s.IsOther("Gap_Friend") && !s.IsMine("Gap_Friend"), "3b: a name that joined your area since the last run, as far back: another player");
+                        Settings saved = load();
+                        Check(saved.IsSure("Gap_Char") && saved.IsOther("Gap_Friend"), "3b: and that's saved at once");
+                        List<Death> earlier = e.Deaths.FindAll(x => x.Character == "Later_Char");
+                        Check(earlier.Count == 1 && earlier[0].Earlier && earlier[0].Status == "Before the app started",
+                            "3: its death before the start is listed as before the app started: " + earlier.Count + " " + (earlier.Count > 0 ? earlier[0].Status : ""));
+                        Check(!s.IsMine("Later_Char") && !s.IsOther("Later_Char"), "3: a name that only died before the start is left for later");
+                        quiet();
+                        Equal(n0, server.Count, "3: nothing posted at the start");
+                        notesAre(new string[0], "3: no notice at the start");
+                        Append(log, line("Later_Char has been slain."));
+                        e.PollNow();
+                        Death d = lastDeath(e);
+                        Check(d != null && d.Character == "Later_Char" && !d.Earlier && d.Owner == DeathOwner.Mine && d.JustAdded, "3: its first death after the start is yours");
+                        Check(s.IsMine("Later_Char") && s.IsAutoAdded("Later_Char"), "3: added as a new character");
+                        notesAre(new[] { newChar("Later_Char") }, "3: the new character is announced");
+                        Check(d != null && e.Armed == d && d.Status == Engine.WaitingStatus, "3: held while its death screen is watched: " + status(d));
+                        quiet();
+                        Equal(n0, server.Count, "3: not posted before the death ends");
+                        Append(log, area(3, "G1_3"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n0 + 1, 5000), "3: posted once the death ends");
+                        quiet();
+                        Equal(n0 + 1, server.Count, "3: one message");
+                        Check(sentText(n0).Contains("Later_Char has been slain") && sentText(n0).Contains("Level 4 Ranger"), "3: Later_Char's death");
+
+                        // 3b. Gap_Char is surely yours. So when a name never seen dies in its area and
+                        // then Gap_Char does, that name is a party member, and only Gap_Char's death is posted.
+                        notes.Clear();
+                        int n1 = server.Count;
+                        Append(log, area(5, "G1_5") + line("Gap_Mate has been slain.") + line("Gap_Char has been slain.") + area(5, "G1_5"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count >= n1 + 1, 5000), "3b: a death is posted");
+                        quiet();
+                        List<MockDiscord.Req> sent = server.All.GetRange(n1, server.Count - n1);
+                        Check(sent.Exists(r => r.BodyText.Contains("Gap_Char has been slain")), "3b: Gap_Char's death is posted");
+                        Equal(n1 + 1, server.Count, "3b: only Gap_Char's death is posted, not that of the party member who died in its area before it");
+                        Check(!sent.Exists(r => r.BodyText.Contains("Gap_Mate")), "3b: Gap_Mate's death isn't posted");
+                        Check(s.IsOther("Gap_Mate") && !s.IsMine("Gap_Mate"), "3b: Gap_Mate is another player");
+                        notesAre(new[] { newChar("Gap_Mate") }, "3b: Gap_Char isn't announced as a new character (only Gap_Mate is, before Gap_Char dies)");
+
+                        // 3b, the other order: Gap_Char dies, then a name never seen in its area: that's
+                        // a party member at once (not added, not announced, not posted).
+                        notes.Clear();
+                        int n2 = server.Count;
+                        Append(log, area(6, "G1_6") + line("Gap_Char has been slain.") + line("Gap_Stranger has been slain."));
+                        e.PollNow();
+                        Death gap = e.Deaths.FindLast(x => x.Character == "Gap_Char");
+                        Death stranger = lastDeath(e);
+                        Check(gap != null && gap.Owner == DeathOwner.Mine && !gap.JustAdded && e.Armed == gap && gap.Status == Engine.WaitingStatus, "3b: Gap_Char's death is yours, held: " + status(gap));
+                        Check(stranger != null && stranger.Character == "Gap_Stranger" && stranger.Owner == DeathOwner.OtherPlayer && stranger.Status == "Other player, not posted",
+                            "3b: a name never seen that dies in Gap_Char's area after it is another player's death: " + status(stranger));
+                        Check(s.IsOther("Gap_Stranger") && !s.IsMine("Gap_Stranger"), "3b: and remembered as another player");
+                        notesAre(new string[0], "3b: nobody is announced as a new character");
+                        Append(log, area(6, "G1_6"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n2 + 1, 5000), "3b: Gap_Char's death is posted once it ends");
+                        quiet();
+                        Equal(n2 + 1, server.Count, "3b: only Gap_Char's");
+                        Check(sentText(n2).Contains("Gap_Char has been slain"), "3b: Gap_Char's death");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    Equal(new FileInfo(log).Length, load().HistoryReadTo, "3: on quitting, how far the log was read is saved");
+                }
+
+                // 4. The game restarts while the app runs, and a character made after that plays.
+                {
+                    string log = Path.Combine(dir, "s4-client.txt");
+                    File.WriteAllText(log, opening("2026/12/02 16:00:00") + area(40, "G2_1") + line("Hero (Mercenary) is now level 40"));
+                    Settings s = install(log, false);
+                    notes.Clear();
+                    int n0 = server.Count;
+                    Engine e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "4: primed");
+                        Append(log, line("Hero has been slain."));
+                        e.PollNow();
+                        Death hero = lastDeath(e);
+                        Check(hero != null && hero.Character == "Hero" && e.Armed == hero && hero.Status == Engine.WaitingStatus, "4: Hero's death is held: " + status(hero));
+                        // The game is restarted on the death screen: that ends the death.
+                        Append(log, opening("2026/12/02 17:00:00"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n0 + 1, 5000), "4: the game restart ends Hero's death: posted");
+                        Check(sentText(n0).Contains("Hero has been slain"), "4: Hero's death");
+                        Equal(0, e.SessionDeaths, "4: the session count starts over with the game");
+                        Append(log, area(1, "G1_1") + line("Restart_Char (Sorceress) is now level 2") + line("Restart_Char has been slain."));
+                        e.PollNow();
+                        Death d = lastDeath(e);
+                        Check(d != null && d.Character == "Restart_Char" && d.Owner == DeathOwner.Mine && d.JustAdded, "4: the new character's death is yours");
+                        Equal(1, d != null ? d.Number : -1, "4: death 1 of the new game session");
+                        Check(s.IsMine("Restart_Char") && s.IsAutoAdded("Restart_Char"), "4: added as a new character");
+                        notesAre(new[] { newChar("Restart_Char") }, "4: the new character is announced");
+                        Check(d != null && e.Armed == d && d.Status == Engine.WaitingStatus, "4: held while its death screen is watched: " + status(d));
+                        quiet();
+                        Equal(n0 + 1, server.Count, "4: not posted before the death ends");
+                        Append(log, area(1, "G1_1"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n0 + 2, 5000), "4: posted once the death ends");
+                        quiet();
+                        Equal(n0 + 2, server.Count, "4: one message for it");
+                        Check(sentText(n0 + 1).Contains("Restart_Char has been slain") && sentText(n0 + 1).Contains("Level 2 Sorceress"), "4: Restart_Char's death");
+                        Check(d != null && Pump(() => d.Status == "Posted", 2000), "4: status: " + status(d));
+                        Check(load().IsMine("Restart_Char"), "4: saved as one of your characters");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                }
+
+                // 7. The app starts in the middle of an area where one of your characters died just
+                // before: a name never seen that dies there next is someone else (as it is when the
+                // app runs all along), not a new character of yours.
+                {
+                    string log = Path.Combine(dir, "s7-client.txt");
+                    File.WriteAllText(log, opening("2026/12/02 16:39:41") + area(30, "G2_3") + line("Hero (Mercenary) is now level 30") + line("Hero has been slain."));
+                    Settings s = install(log, true);
+                    notes.Clear();
+                    int n0 = server.Count;
+                    Engine e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "7: primed");
+                        Death hero = lastDeath(e);
+                        Check(hero != null && hero.Character == "Hero" && hero.Earlier && hero.Status == "Before the app started", "7: Hero's death just before the start is listed as before");
+                        // Hero is back at the checkpoint (no loading screen); a party member who was in
+                        // the area already dies.
+                        Append(log, line("Party_Ghost has been slain."));
+                        e.PollNow();
+                        Death g = lastDeath(e);
+                        Check(!s.IsMine("Party_Ghost"), "7: a name never seen dying where Hero just died isn't added as yours");
+                        Check(g != null && g.Character == "Party_Ghost" && g.Owner == DeathOwner.OtherPlayer && s.IsOther("Party_Ghost"), "7: it's another player, as with the app running: " + status(g));
+                        Check(load().IsOther("Party_Ghost"), "7: and that's saved");
+                        Append(log, area(30, "G2_3"));
+                        e.PollNow();
+                        quiet();
+                        Equal(n0, server.Count, "7: and it isn't posted");
+                        notesAre(new string[0], "7: nor announced as a new character");
+                        // The same with the app running all along: Hero dies, then a name never seen.
+                        int n1 = server.Count;
+                        Append(log, line("Hero has been slain.") + line("Ghost_Two has been slain."));
+                        e.PollNow();
+                        Death two = lastDeath(e);
+                        Check(two != null && two.Character == "Ghost_Two" && two.Owner == DeathOwner.OtherPlayer && s.IsOther("Ghost_Two"), "7: with the app running, that name is another player: " + status(two));
+                        Append(log, area(31, "G2_4"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n1 + 1, 5000), "7: Hero's death is posted");
+                        quiet();
+                        Equal(n1 + 1, server.Count, "7: only Hero's");
+                        Check(sentText(n1).Contains("Hero has been slain"), "7: Hero's death");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+
+                    // 7b. Started where a name never seen died twice just before (a new character of
+                    // yours, as far as the app could tell): a name never seen that dies next is held back,
+                    // as with the app running, and the first one is still added at its next death.
+                    Append(log, area(32, "G2_5") + line("Twice_Char has been slain.") + line("Twice_Char has been slain."));
+                    s = load();
+                    notes.Clear();
+                    n0 = server.Count;
+                    e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "7b: primed");
+                        Check(!s.IsMine("Twice_Char") && !s.IsOther("Twice_Char"), "7b: a name that only died before the start is left for later");
+                        Append(log, line("Unseen_Pal has been slain."));
+                        e.PollNow();
+                        Death pal = lastDeath(e);
+                        Check(pal != null && pal.Character == "Unseen_Pal" && pal.Owner == DeathOwner.Unsure && !s.IsMine("Unseen_Pal"),
+                            "7b: a name never seen that dies next is held back, as with the app running: " + status(pal));
+                        Append(log, line("Twice_Char has been slain."));
+                        e.PollNow();
+                        Death twice = lastDeath(e);
+                        Check(twice != null && twice.Character == "Twice_Char" && twice.Owner == DeathOwner.Mine && s.IsAutoAdded("Twice_Char"), "7b: the name that died before is added at its next death");
+                        notesAre(new[] { newChar("Twice_Char") }, "7b: only it is announced");
+                        Append(log, area(32, "G2_5"));
+                        e.PollNow();
+                        Check(Pump(() => server.Count == n0 + 1, 5000), "7b: its death is posted");
+                        quiet();
+                        Equal(n0 + 1, server.Count, "7b: only its death");
+                        Check(sentText(n0).Contains("Twice_Char has been slain"), "7b: Twice_Char's death");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                }
+
+                // 8. The log was replaced by a shorter one at the same path: how far the old one was
+                // read doesn't count, so all of the new one is read (it was all written while the app
+                // was off), and how far it was read starts over. 8b and 8c: with a new log longer than
+                // what's read at each start.
+                {
+                    string log = Path.Combine(dir, "s8-client.txt");
+                    File.WriteAllText(log, opening("2026/12/01 20:00:00") + area(40, "G2_1") + line("Hero (Mercenary) is now level 40") + filler());
+                    Settings s = install(log, false);
+                    Engine e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "8: an earlier run follows the long log");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    s = load();
+                    Check(s.HistoryReadTo > Engine.PrimeBytes, "8: and saved how far it read it: " + s.HistoryReadTo);
+                    File.WriteAllText(log, opening("2026/12/02 16:39:41") + area(1, "G1_1") + line("Short_Char (Monk) is now level 2")
+                        + line("Short_Char has received +1 [Charm] Slot.") + area(2, "G1_2"));
+                    string m = mark();
+                    e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "8: primed");
+                        Equal(0, historyReads(m), "8: the same log: its history isn't read again");
+                        Check(s.IsSure("Short_Char"), "8: a quest reward in the new log is learned");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    Equal(new FileInfo(log).Length, load().HistoryReadTo, "8: how far the log was read starts over with it");
+                }
+
+                // 9. A line the game has written only in part when the app quits isn't counted as
+                // read: the next start reads it whole, even after more than Engine.PrimeBytes since.
+                {
+                    string log = Path.Combine(dir, "s9-client.txt");
+                    File.WriteAllText(log, opening("2026/12/02 16:39:41") + area(40, "G2_1") + line("Hero (Mercenary) is now level 40"));
+                    long whole = new FileInfo(log).Length;
+                    Settings s = install(log, false);
+                    Engine e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "9: primed");
+                        Append(log, line("Half_Char has received +1 [Charm] Slot.").TrimEnd('\n'));  // no newline yet
+                        e.PollNow();
+                        Check(!s.IsMine("Half_Char"), "9: a line written only in part isn't read yet");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    Check(whole < new FileInfo(log).Length, "9: the line was written in part");
+                    Equal(whole, load().HistoryReadTo, "9: on quitting, how far the log was read stops before the line written only in part");
+                    // The game finishes the line, then writes more than the end of the log read at each start.
+                    Append(log, "\n" + filler());
+                    s = load();
+                    notes.Clear();
+                    int n0 = server.Count;
+                    e = startApp(s, null);
+                    try
+                    {
+                        Check(primed(e), "9: primed again");
+                        Check(s.IsSure("Half_Char"), "9: the line finished after the app quit is read whole: Half_Char's quest reward makes it surely yours");
+                        quiet();
+                        Equal(n0, server.Count, "9: nothing posted");
+                        notesAre(new string[0], "9: no notice");
+                    }
+                    finally
+                    {
+                        e.Dispose();
+                    }
+                    Equal(new FileInfo(log).Length, load().HistoryReadTo, "9: and on quitting, how far the log was read is saved");
+                }
+            }
+        }
+
+        /// <summary>
+        /// The game log moves (another install, Steam instead of standalone, a reinstall): the log
+        /// the running game writes to is followed, and a followed log that's gone is looked for
+        /// again. Each new log is saved in the settings (the Settings tab's game log box follows
+        /// SettingsChanged). The game window is only looked for every LogCheckMs, not at every poll.
+        /// Path of Exile 1 (same window class, the same lines in its own log) is left out.
+        /// </summary>
+        static void TestLogMoves()
+        {
+            // Which game window is Path of Exile 2's (by its title, else by its exe's folder).
+            var plain = new Settings();
+            Check(LogLocator.IsPoe2(plain, "Path of Exile 2", @"D:\Games\PoE\PathOfExile.exe"), "a window titled Path of Exile 2 is the game's");
+            Check(LogLocator.IsPoe2(plain, "path of exile 2", null), "whatever the case");
+            Check(!LogLocator.IsPoe2(plain, "Path of Exile", @"D:\Games\Path of Exile\PathOfExile.exe"), "Path of Exile 1's window isn't");
+            Check(!LogLocator.IsPoe2(plain, "Path of Exile", @"D:\Games\PoE\PathOfExile.exe"), "nor one titled Path of Exile, wherever its exe is");
+            Check(!LogLocator.IsPoe2(plain, "", @"D:\Games\Path of Exile\PathOfExile.exe"), "a title that can't be read, with Path of Exile 1's folder: no");
+            Check(!LogLocator.IsPoe2(plain, null, @"D:\Path of Exile 2 stuff\Path of Exile\PathOfExile.exe"), "only the exe's own folder counts");
+            Check(LogLocator.IsPoe2(plain, "", @"C:\Program Files (x86)\Steam\steamapps\common\Path of Exile 2\PathOfExileSteam.exe"), "a title that can't be read, with the exe in a Path of Exile 2 folder: yes");
+            Check(LogLocator.IsPoe2(plain, "Some Other Title", @"C:\Program Files (x86)\Grinding Gear Games\Path of Exile 2\PathOfExile.exe"), "another title, with the exe in a Path of Exile 2 folder: yes");
+            Check(!LogLocator.IsPoe2(plain, null, null), "nothing known: no");
+            Check(!LogLocator.IsPoe2(plain, "My Game", @"D:\x\Game.exe"), "a title not set in the settings: no");
+            var custom = new Settings();
+            custom.WindowTitle = "My Game";
+            Check(LogLocator.IsPoe2(custom, "My Game", @"D:\x\Game.exe"), "the window title set in the settings: yes");
+            Check(!LogLocator.IsPoe2(custom, "Path of Exile", @"D:\Games\Path of Exile\PathOfExile.exe"), "with a title set, Path of Exile 1's window still isn't");
+
+            using (var server = new MockDiscord())
+            using (var ui = new Control())
+            {
+                IntPtr force = ui.Handle;
+                string dir = Path.Combine(root, "log-moves");
+                string oldLog = Path.Combine(dir, "standalone", "logs", "Client.txt");
+                string steamExe = Path.Combine(dir, "steam", "PathOfExileSteam.exe");
+                string steamLog = Path.Combine(dir, "steam", "logs", "Client.txt");
+                string freshExe = Path.Combine(dir, "fresh", "PathOfExile.exe");  // no log there yet
+                string thirdLog = Path.Combine(dir, "reinstall", "logs", "Client.txt");
+                string poe1Exe = Path.Combine(dir, "Path of Exile", "PathOfExile.exe");
+                string poe1Log = Path.Combine(dir, "Path of Exile", "logs", "Client.txt");
+                Directory.CreateDirectory(Path.GetDirectoryName(oldLog));
+                Directory.CreateDirectory(Path.GetDirectoryName(steamLog));
+                Directory.CreateDirectory(Path.GetDirectoryName(thirdLog));
+                Directory.CreateDirectory(Path.GetDirectoryName(poe1Log));
+                string cfg = Path.Combine(dir, "config.json");
+                int seed = 0;
+                Func<string, string> opening = when => when + " ***** LOG FILE OPENING *****\n";
+                Func<int, string, string> area = (lvl, code) => D + "Generating level " + lvl + " area \"" + code + "\" with seed " + (++seed) + "\n";
+                Func<string, string> line = text => P + ": " + text + "\n";
+                File.WriteAllText(oldLog, opening("2026/12/01 20:00:00") + area(40, "G2_1") + line("Hero (Mercenary) is now level 40"));
+
+                var s = new Settings();
+                s.WebhookUrl = server.Url + "/api/webhooks/8/moves";
+                s.Characters.Add("Hero");
+                s.LogPath = oldLog;
+                s.Save(cfg);
+                var e = new Engine(s, ui);
+                IntPtr game = IntPtr.Zero;  // the game isn't running
+                string exe = null;
+                string title = null;
+                int windowLooks = 0;
+                string detected = null;
+                var changes = new List<string>();  // the game log in the settings at each change
+                var followed = new List<string>();  // and the one followed then
+                e.FindGameWindow = () =>
+                {
+                    windowLooks++;
+                    return game;
+                };
+                OneWindow(e);  // and only that window, never a real one
+                e.GameExe = h => h != IntPtr.Zero && h == game ? exe : null;
+                e.GameTitle = h => h != IntPtr.Zero && h == game ? title : null;
+                e.DetectLog = () => detected;
+                e.DeathAnimationMs = 0;
+                e.SettingsChanged += () =>
+                {
+                    s.Save(cfg);  // as the app does
+                    changes.Add(s.LogPath);
+                    followed.Add(e.LogPath);
+                };
+                e.ReadToChanged += () => Settings.SaveReadTo(cfg, s);  // as the app does at quitting
+                // Polls until the condition holds (a check only runs once LogCheckMs has passed).
+                Func<Func<bool>, bool> pollUntil = until => Pump(() =>
+                {
+                    e.PollNow();
+                    return until();
+                }, 10000);
+                e.Start();
+                try
+                {
+                    Check(Pump(() => !e.Priming && e.LogPath != null, 10000), "primed");
+                    Equal(oldLog, e.LogPath, "the log in the settings is followed");
+                    windowLooks = 0;
+                    for (int i = 0; i < 20; i++) e.PollNow();
+                    Check(windowLooks <= 1, "the game window isn't looked for at every poll: " + windowLooks + " times in 20 polls");
+
+                    // The game runs from the install whose log is followed: nothing changes.
+                    game = new IntPtr(777);
+                    title = "Path of Exile 2";
+                    exe = Path.Combine(dir, "standalone", "PathOfExile.exe");
+                    e.LogCheckMs = 0;
+                    windowLooks = 0;
+                    Check(pollUntil(() => windowLooks > 0), "the game window is looked for");
+                    Equal(oldLog, e.LogPath, "the game writes to the followed log: it's still followed");
+                    Check(!e.Priming, "and isn't read again");
+                    // A game with no log next to it yet (just installed): nothing changes either.
+                    exe = freshExe;
+                    windowLooks = 0;
+                    Check(pollUntil(() => windowLooks > 0), "the game window is looked for again");
+                    Equal(oldLog, e.LogPath, "a game with no log yet: the old one is still followed");
+
+                    // Path of Exile 1 runs instead (the same window class, the same lines in its own
+                    // log), and one of its characters dies: its log isn't followed, and nothing changes.
+                    File.WriteAllText(poe1Log, opening("2026/12/02 12:00:00") + area(60, "1_1_1") + line("Exile_One (Duelist) is now level 60")
+                        + line("Exile_One has received +1 Passive Skill Point."));
+                    game = new IntPtr(778);
+                    title = "Path of Exile";
+                    exe = poe1Exe;
+                    int changesBefore = changes.Count;
+                    int posts = server.Count;
+                    windowLooks = 0;
+                    Check(pollUntil(() => windowLooks >= 2), "Path of Exile 1's window is looked at");
+                    Append(poe1Log, line("Exile_One has been slain.") + line("Exile_Two has been slain."));
+                    windowLooks = 0;
+                    Check(pollUntil(() => windowLooks >= 2), "and again after deaths in its log");
+                    // Its title can't be read: its exe isn't in a Path of Exile 2 folder, so still no.
+                    title = null;
+                    windowLooks = 0;
+                    Check(pollUntil(() => windowLooks >= 2), "and with a title that can't be read");
+                    Pump(() => false, 300);
+                    Equal(oldLog, e.LogPath, "Path of Exile 1's log isn't followed");
+                    Check(!e.Priming, "the followed log isn't read again");
+                    Equal(oldLog, s.LogPath, "nor put in the settings");
+                    Equal(oldLog, Settings.Load(cfg).LogPath, "nor saved");
+                    Equal(changesBefore, changes.Count, "the settings didn't change");
+                    Equal(posts, server.Count, "nothing posted");
+                    Check(!e.Deaths.Exists(x => x.Character.StartsWith("Exile_", StringComparison.Ordinal)), "its deaths aren't listed");
+                    Check(!s.IsMine("Exile_One") && !s.IsOther("Exile_One") && !s.IsMine("Exile_Two"), "nor its characters learned");
+
+                    // The game is installed again with Steam and runs from there.
+                    File.WriteAllText(steamLog, opening("2026/11/20 20:00:00") + area(1, "G1_1") + line("Steam_Main (Warrior) is now level 2")
+                        + line("Steam_Main has received +1 [Charm] Slot.") + line("Steam_Pal has joined the area.") + area(2, "G1_2"));
+                    game = new IntPtr(777);
+                    title = "Path of Exile 2";
+                    exe = steamExe;
+                    e.LogCheckMs = 10000;
+                    for (int i = 0; i < 5; i++) e.PollNow();
+                    Equal(oldLog, e.LogPath, "not before the next check (every 10 s)");
+                    e.LogCheckMs = 0;
+                    int before = changes.Count;
+                    Check(pollUntil(() => e.LogPath == steamLog), "the running game's log is followed");
+                    Check(Pump(() => !e.Priming && e.LogPath != null, 10000), "primed");
+                    Equal(steamLog, e.LogPath, "the Steam log is followed");
+                    Equal(steamLog, s.LogPath, "it's the game log in the settings");
+                    Check(changes.Count > before && changes[before] == steamLog && followed[before] == oldLog,
+                        "the settings changed as soon as the move was seen, not only once the new log was read (the Settings tab's game log box follows)");
+                    Equal(steamLog, Settings.Load(cfg).LogPath, "and were saved");
+                    Equal(steamLog, s.HistoryRead, "its history is read, as a new log's");
+                    Check(s.IsSure("Steam_Main") && s.IsOther("Steam_Pal"), "and learned from");
+                    Equal("Watching for deaths", e.Headline, "headline");
+                    // A death in the game's log is posted; one written to the old log isn't seen.
+                    int n0 = server.Count;
+                    Append(oldLog, line("Hero has been slain.") + area(40, "G2_1"));
+                    Append(steamLog, line("Steam_Main has been slain.") + area(3, "G1_3"));
+                    e.PollNow();
+                    Check(Pump(() => server.Count == n0 + 1, 5000), "a death in the game's log is posted");
+                    Pump(() => false, 300);
+                    Equal(n0 + 1, server.Count, "one message");
+                    Check(server.Count > n0 && server.All[n0].BodyText.Contains("Steam_Main has been slain"), "Steam_Main's death");
+
+                    // The game is closed and uninstalled: its log is gone, and no other is found.
+                    game = IntPtr.Zero;
+                    File.Delete(steamLog);
+                    Check(pollUntil(() => e.LogPath == null), "a log that's gone isn't followed");
+                    Equal("Game log not found", e.Headline, "the headline says so");
+                    Check(!e.Healthy, "and the app isn't shown as working");
+                    // The log is back where it was (the game makes a new one after it's deleted to
+                    // shrink it), and looking for one finds nothing: the one in the settings is followed.
+                    File.WriteAllText(steamLog, opening("2026/12/03 09:00:00") + area(3, "G1_3") + line("Steam_Main (Mercenary) is now level 4"));
+                    Check(pollUntil(() => !e.Priming && e.LogPath == steamLog), "a log that's back where it was is followed again");
+                    Equal(steamLog, s.LogPath, "it's still the game log in the settings");
+                    Equal("Watching for deaths", e.Headline, "headline once it's back");
+                    n0 = server.Count;
+                    Append(steamLog, line("Steam_Main has been slain.") + area(4, "G1_4"));
+                    e.PollNow();
+                    Check(Pump(() => server.Count == n0 + 1, 5000), "a death written to it is posted");
+                    Check(server.Count > n0 && server.All[n0].BodyText.Contains("Steam_Main has been slain"), "Steam_Main's death, from the log that's back");
+                    File.Delete(steamLog);
+                    Check(pollUntil(() => e.LogPath == null), "gone again: not followed");
+                    // The game is installed again: its log is found, followed and saved.
+                    File.WriteAllText(thirdLog, opening("2026/12/03 10:00:00") + area(1, "G1_1") + line("Third_Char (Witch) is now level 2")
+                        + line("Third_Char has received +1 [Charm] Slot.") + area(2, "G1_2"));
+                    detected = thirdLog;
+                    before = changes.Count;
+                    Check(pollUntil(() => !e.Priming && e.LogPath == thirdLog), "the log found is followed");
+                    Equal(thirdLog, s.LogPath, "it's the game log in the settings");
+                    Check(changes.Count > before && changes[before] == thirdLog, "the settings changed with it");
+                    Equal(thirdLog, Settings.Load(cfg).LogPath, "and were saved");
+                    Check(s.IsSure("Third_Char") && s.IsSure("Steam_Main"), "its history is read, and what was learned before is kept");
+                    Equal("Watching for deaths", e.Headline, "headline once found");
+                }
+                finally
+                {
+                    e.Dispose();
+                }
+            }
+        }
+
+        /// <summary>All of the app's log (it starts a new file at 1 MB).</summary>
+        static string AppLogText()
+        {
+            var text = new StringBuilder();
+            foreach (string f in new[] { AppPaths.LogFile + ".1", AppPaths.LogFile })
+            {
+                if (!File.Exists(f)) continue;
+                using (var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var r = new StreamReader(fs, Encoding.UTF8)) text.Append(r.ReadToEnd());
+            }
+            return text.ToString();
+        }
+
+        /// <summary>The app's log from the mark on (see AppLogMark), or "" if the mark isn't there.</summary>
+        static string AppLogSince(string mark)
+        {
+            string all = AppLogText();
+            int at = all.LastIndexOf(mark, StringComparison.Ordinal);
+            return at < 0 ? "" : all.Substring(at);
+        }
+
+        /// <summary>
+        /// Quitting the app (TrayApp) saves config.json safely: a hand edit made while it ran is
+        /// kept; a config.json that can't be read is left alone, and the app log says so without
+        /// repeating it; a full save that failed is done at quitting, also when the game log wasn't
+        /// read further; config.json is never written over in place; quitting while the game log
+        /// is still being read changes nothing.
+        /// </summary>
+        static void TestQuitApp()
+        {
+            string dir = Path.Combine(root, "quit-app");
+            string log = Path.Combine(dir, "logs", "Client.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(log));
+            var lines = new StringBuilder("2026/12/03 10:00:00 ***** LOG FILE OPENING *****\n");
+            for (int i = 0; i < 30; i++) lines.Append("2026/12/03 10:00:01 1 2 [INFO Client 1] filler line " + i + "\n");
+            File.WriteAllText(log, lines.ToString());
+            Directory.CreateDirectory(AppPaths.ConfigDir);
+            string cfg = AppPaths.ConfigFile;
+            string tmp = cfg + ".tmp";
+            const string hook = "https://discord.com/api/webhooks/77/quit-secret";
+            byte[] appConfig = File.Exists(cfg) ? File.ReadAllBytes(cfg) : null;  // the test root's, put back after
+            Func<long, string, string> config = (readTo, head) =>
+            {
+                var d = new Dictionary<string, object>();
+                d["webhook_url"] = hook;
+                d["characters"] = new List<string> { "Hero" };
+                d["log_path"] = log;
+                d["log_history_read"] = log;
+                d["log_read_to"] = readTo;
+                d["log_head"] = head;
+                d["unknown_key"] = new Dictionary<string, object> { { "x", new List<object> { 1, 2.50m } } };
+                return Json.Serialize(d, true) + "\n";
+            };
+            Action<string> grow = what => File.AppendAllText(log, "2026/12/03 10:05:00 1 2 [INFO Client 1] " + what + "\n");
+            Func<Dictionary<string, object>> read = () => Json.ParseObject(File.ReadAllText(cfg));
+            Func<Settings, TrayApp> start = s =>
+            {
+                var app = new TrayApp(s, false, false);
+                app.Engine.FindGameWindow = () => IntPtr.Zero;
+                OneWindow(app.Engine);
+                app.Engine.GameExe = h => null;
+                app.Engine.GameTitle = h => null;
+                app.Engine.DetectLog = () => null;
+                return app;
+            };
+            try
+            {
+                // A: an ordinary quit after the log was read further; config.json was edited by hand meanwhile.
+                {
+                    File.WriteAllText(cfg, config(0, ""));
+                    using (TrayApp app = start(Settings.Load(cfg)))
+                    {
+                        Check(Pump(() => !app.Engine.Priming && app.Engine.LogPath != null, 5000), "quit A: primed");
+                        Dictionary<string, object> d = read();
+                        d["hand_key"] = "kept";
+                        d["characters"] = new object[] { "Hero", "Hand_Char" };
+                        File.WriteAllText(cfg, Json.Serialize(d, true));
+                        grow("a");
+                        app.Engine.PollNow();
+                        app.Quit();
+                    }
+                    Dictionary<string, object> after = read();
+                    Equal(hook, Json.GetString(after, "webhook_url", null), "quit A: the webhook is kept");
+                    Equal("kept", Json.GetString(after, "hand_key", null), "quit A: a key added by hand is kept");
+                    Check(Json.GetStringList(after, "characters").Contains("Hand_Char"), "quit A: a character added by hand is kept");
+                    Equal(new FileInfo(log).Length, Json.GetLong(after, "log_read_to", -1), "quit A: log_read_to is where the log ends");
+                    Check(!File.Exists(tmp), "quit A: nothing left beside config.json");
+                }
+
+                // B: config.json can't be read at quitting (locked by another program, or broken by
+                // hand): it's left alone, and the app log says so without repeating it.
+                foreach (string mode in new[] { "locked", "broken" })
+                {
+                    File.WriteAllText(cfg, config(0, ""));
+                    string mark = AppLogMark();
+                    string before = null;
+                    using (TrayApp app = start(Settings.Load(cfg)))
+                    {
+                        Check(Pump(() => !app.Engine.Priming && app.Engine.LogPath != null, 5000), "quit B " + mode + ": primed");
+                        grow("b");
+                        app.Engine.PollNow();
+                        if (mode == "broken")
+                        {
+                            string whole = File.ReadAllText(cfg);
+                            File.WriteAllText(cfg, whole.Substring(0, whole.Length / 2));
+                        }
+                        before = File.ReadAllText(cfg);
+                        if (mode == "locked")
+                        {
+                            using (var hold = new FileStream(cfg, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) app.Quit();
+                        }
+                        else app.Quit();
+                    }
+                    string logged = AppLogSince(mark);
+                    Check(logged.Contains("Couldn't save the settings at quitting"), "quit B " + mode + ": the app log says so");
+                    Check(!logged.Contains("webhooks") && !logged.Contains("quit-secret") && !logged.Contains("unknown_key"), "quit B " + mode + ": without repeating config.json");
+                    Equal(before, File.ReadAllText(cfg), "quit B " + mode + ": config.json left alone");
+                    Check(!File.Exists(tmp), "quit B " + mode + ": nothing left beside config.json");
+                }
+
+                // C, D: a full save failed (config.json was locked), and the app quits after the log
+                // was read further (C) or not (D): the settings are saved at quitting.
+                foreach (bool further in new[] { true, false })
+                {
+                    string tag = further ? "quit C" : "quit D";
+                    File.WriteAllText(cfg, further ? config(0, "") : config(new FileInfo(log).Length, LogFiles.Head(log)));
+                    Settings s = Settings.Load(cfg);
+                    using (TrayApp app = start(s))
+                    {
+                        Check(Pump(() => !app.Engine.Priming && app.Engine.LogPath != null, 5000), tag + ": primed");
+                        s.Characters.Add("Unsaved_Char");
+                        string err;
+                        using (var hold = new FileStream(cfg, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) err = app.SaveSettings(false);
+                        Check(err != null, tag + ": the full save failed");
+                        if (further)
+                        {
+                            grow("c");
+                            app.Engine.PollNow();
+                        }
+                        app.Quit();
+                    }
+                    Dictionary<string, object> after = read();
+                    Check(Json.GetStringList(after, "characters").Contains("Unsaved_Char"), tag + ": the settings that weren't saved are saved at quitting");
+                    Equal(hook, Json.GetString(after, "webhook_url", null), tag + ": with the webhook");
+                    Equal(new FileInfo(log).Length, Json.GetLong(after, "log_read_to", -1), tag + ": and how far the log was read");
+                    Check(!File.Exists(tmp), tag + ": nothing left beside config.json");
+                }
+
+                // E: a full save failed, and at quitting config.json is held open by a program that lets
+                // it be read and written but not deleted: it isn't written over in place.
+                {
+                    File.WriteAllText(cfg, config(0, ""));
+                    Settings s = Settings.Load(cfg);
+                    string mark = AppLogMark();
+                    string before = null;
+                    string seen = null;
+                    using (TrayApp app = start(s))
+                    {
+                        Check(Pump(() => !app.Engine.Priming && app.Engine.LogPath != null, 5000), "quit E: primed");
+                        s.Characters.Add("Unsaved_Char");
+                        string err;
+                        using (var hold = new FileStream(cfg, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) err = app.SaveSettings(false);
+                        Check(err != null, "quit E: the full save failed");
+                        grow("e");
+                        app.Engine.PollNow();
+                        before = File.ReadAllText(cfg);
+                        using (var hold = new FileStream(cfg, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            app.Quit();
+                            hold.Position = 0;
+                            seen = new StreamReader(hold, Encoding.UTF8).ReadToEnd();
+                        }
+                    }
+                    Equal(before, seen, "quit E: config.json isn't written over in place");
+                    Equal(before, File.ReadAllText(cfg), "quit E: it's as it was");
+                    Check(!File.Exists(tmp), "quit E: nothing left beside config.json");
+                    Check(AppLogSince(mark).Contains("Couldn't save the settings at quitting"), "quit E: the app log says so");
+                }
+
+                // F: quitting while the game log is still being read changes nothing.
+                {
+                    File.WriteAllText(cfg, config(0, ""));
+                    byte[] before = File.ReadAllBytes(cfg);
+                    using (TrayApp app = start(Settings.Load(cfg)))
+                    {
+                        app.Quit();
+                        Pump(() => false, 500);
+                    }
+                    Equal(Convert.ToBase64String(before), Convert.ToBase64String(File.ReadAllBytes(cfg)), "quit F: quitting while the log is read leaves config.json as it was");
+                    Check(!File.Exists(tmp), "quit F: nothing left beside config.json");
+                }
+            }
+            finally
+            {
+                if (File.Exists(tmp)) File.Delete(tmp);
+                if (appConfig != null) File.WriteAllBytes(cfg, appConfig);
+                else if (File.Exists(cfg)) File.Delete(cfg);
+            }
+        }
+
+        /// <summary>Whether two parsed JSON values are the same (objects key by key, in order).</summary>
+        static bool SameJson(object a, object b)
+        {
+            if (a == null || b == null) return a == null && b == null;
+            var da = a as IDictionary<string, object>;
+            var db = b as IDictionary<string, object>;
+            if (da != null || db != null)
+            {
+                if (da == null || db == null || da.Count != db.Count) return false;
+                var ka = new List<string>(da.Keys);
+                var kb = new List<string>(db.Keys);
+                for (int i = 0; i < ka.Count; i++)
+                {
+                    if (ka[i] != kb[i] || !SameJson(da[ka[i]], db[kb[i]])) return false;
+                }
+                return true;
+            }
+            var la = a as System.Collections.IEnumerable;
+            var lb = b as System.Collections.IEnumerable;
+            if ((la != null && !(a is string)) || (lb != null && !(b is string)))
+            {
+                if (la == null || lb == null || a is string || b is string) return false;
+                var ia = new List<object>();
+                var ib = new List<object>();
+                foreach (object x in la) ia.Add(x);
+                foreach (object x in lb) ib.Add(x);
+                if (ia.Count != ib.Count) return false;
+                for (int i = 0; i < ia.Count; i++)
+                {
+                    if (!SameJson(ia[i], ib[i])) return false;
+                }
+                return true;
+            }
+            if (a is decimal && b is decimal) return ((decimal)a).ToString(CultureInfo.InvariantCulture) == ((decimal)b).ToString(CultureInfo.InvariantCulture);
+            return a.GetType() == b.GetType() && a.Equals(b);
+        }
+
+        /// <summary>
+        /// After every engine run above: the app's log has none of the settings that say how far the
+        /// game log was read or when a guess was added (they're only in config.json), and no webhook.
+        /// </summary>
+        static void TestAppLogPrivate()
+        {
+            string all = AppLogText();
+            Check(all.Contains("Read the game log's history"), "the app log was written by the engines (" + all.Length + " characters)");
+            foreach (string key in new[] { "log_read_to", "log_head", "auto_added_at", "HistoryReadTo", "HistoryHead", "AutoAddedAt" })
+                Check(!all.Contains(key), "the app log doesn't name " + key);
+            System.Text.RegularExpressions.Match head = System.Text.RegularExpressions.Regex.Match(all, "\\b[0-9A-Fa-f]{40}\\b");
+            Check(!head.Success, "the app log has no log_head fingerprint" + (head.Success ? ": " + head.Value : ""));
+            Check(!all.Contains("/api/webhooks/"), "the app log has no webhook");
+        }
+
+        /// <summary>A line in the app's log to count from (see HistoryReadsSince).</summary>
+        static string AppLogMark()
+        {
+            string m = "test mark " + Guid.NewGuid().ToString("N");
+            AppLog.Write(m);
+            return m;
+        }
+
+        /// <summary>How many times the app log says the game log's history was read since the mark.</summary>
+        static int HistoryReadsSince(string mark)
+        {
+            var text = new StringBuilder();
+            foreach (string f in new[] { AppPaths.LogFile + ".1", AppPaths.LogFile })  // it starts a new file at 1 MB
+            {
+                if (!File.Exists(f)) continue;
+                using (var fs = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var r = new StreamReader(fs, Encoding.UTF8)) text.Append(r.ReadToEnd());
+            }
+            string all = text.ToString();
+            int at = all.LastIndexOf(mark, StringComparison.Ordinal);
+            if (at < 0) return -1;
+            int n = 0;
+            while ((at = all.IndexOf("Read the game log's history", at, StringComparison.Ordinal)) >= 0)
+            {
+                n++;
+                at++;
+            }
+            return n;
+        }
+
+        static object PrivateField(object o, string name)
+        {
+            return o.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance).GetValue(o);
+        }
+
+        static void SetPrivateField(object o, string name, object value)
+        {
+            o.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance).SetValue(o, value);
+        }
+
         // --- discord ------------------------------------------------------------------------
 
         static Death SampleDeath()
@@ -425,11 +2420,18 @@ namespace DeathRecapPoster.Tests
             Check(json.Contains("died to their own damage"), "suicide title");
             Check(json.Contains("in **Spires Of Deshar**\""), "area from code, no level");
             Check(!json.Contains("\"Character\""), "no character field without a level");
-            string edit = Json.Serialize(Embeds.ScreenshotEdit(SampleDeath()), false);
-            Check(edit.Contains("\"image\":{\"url\":\"attachment://death-summary.png\"}"), "edit has the image");
-            Check(edit.Contains("\"attachments\":[{\"id\":0,\"filename\":\"death-summary.png\"}]"), "edit lists the attachment");
+            string shot = Json.Serialize(Embeds.ScreenshotMessage(SampleDeath()), false);
+            Check(shot.Contains("\"image\":{\"url\":\"attachment://death-summary.png\"}") && shot.Contains("\"allowed_mentions\""), "the Death Summary message has the image, and pings no one");
             byte[] png = Embeds.TestImage();
             Check(png.Length > 100 && png[0] == 0x89 && png[1] == (byte)'P', "test image is a PNG");
+        }
+
+        // An edit that adds a picture to a message, as the test webhook message does.
+        static Dictionary<string, object> ImageEdit()
+        {
+            return Embeds.Obj(
+                "embeds", new List<object> { Embeds.Obj("title", "x", "image", Embeds.Obj("url", "attachment://" + DiscordClient.ImageName)) },
+                "attachments", new List<object> { Embeds.Obj("id", 0, "filename", DiscordClient.ImageName) });
         }
 
         static void TestDiscord()
@@ -451,7 +2453,7 @@ namespace DeathRecapPoster.Tests
                 Check(r.UserAgent.StartsWith("DeathRecapPoster/"), "user agent");
 
                 byte[] png = Embeds.TestImage();
-                client.Edit("1", Embeds.ScreenshotEdit(SampleDeath()), png);
+                client.Edit("1", ImageEdit(), png);
                 r = server.Last;
                 Equal("PATCH", r.Method, "patch");
                 Equal("/api/webhooks/123/token/messages/1?thread_id=777", r.Target, "edit url");
@@ -470,7 +2472,7 @@ namespace DeathRecapPoster.Tests
                 bool threw = false;
                 try
                 {
-                    client.Edit("999", Embeds.ScreenshotEdit(SampleDeath()), png);
+                    client.Edit("999", ImageEdit(), png);
                 }
                 catch (DiscordException e)
                 {
@@ -478,6 +2480,14 @@ namespace DeathRecapPoster.Tests
                 }
                 Check(threw, "HTTP errors become DiscordException");
                 Check(Embeds.TestWebhook(client) == null, "test webhook flow");
+                MockDiscord.Req testEdit = server.Last;
+                Check(testEdit.Method == "PATCH" && testEdit.Target.Contains("/messages/"), "the test message is edited to add the picture: " + testEdit.Method + " " + testEdit.Target);
+                byte[] testJson = testEdit.Part("payload_json");
+                string testPayload = testJson != null ? Encoding.UTF8.GetString(testJson) : "";
+                Check(testPayload.Contains("\"attachments\":[{\"id\":0,\"filename\":\"death-summary.png\"}]") && testPayload.Contains("attachment://death-summary.png"), "the edit lists the attachment and shows it");
+                Check(testPayload.Contains("with a screenshot of the Death Summary"), "and says deaths come with a Death Summary screenshot");
+                byte[] testPng = testEdit.Part("files[0]");
+                Check(testPng != null && testPng.Length > 100 && testPng[0] == 0x89, "the picture is sent with it");
                 server.HtmlNext = true;
                 bool notJson = false;
                 try
@@ -710,46 +2720,37 @@ namespace DeathRecapPoster.Tests
             Check(s.DiscordLinked, "linked");
             Equal("nelly", s.PostName(), "the linked account's name");
             Equal(plain.AvatarUrl, s.PostAvatar(), "and picture");
-            s.Username = "Typed";
-            Equal("Typed", s.PostName(), "a name typed in Settings wins");
             Settings back = Settings.FromDictionary(s.ToDictionary());
             Check(back.DiscordLinked && back.DiscordName == "nelly" && back.DiscordAvatarUrl == plain.AvatarUrl, "kept in config.json");
             back.UnlinkDiscord();
-            Check(!back.DiscordLinked && back.PostAvatar() == "" && back.PostName() == "Typed", "unlinked");
+            Check(!back.DiscordLinked && back.PostAvatar() == "" && back.PostName() == "", "unlinked: the webhook's own name and picture again");
 
             // Which name posts are made under, said as it is.
             var named = new Settings();
-            Equal("Posts are made under the webhook's own name.", named.PostNameNote("above"), "not linked, no name typed");
+            Equal("Posts are made under the webhook's own name.", named.PostNameNote(false), "not linked");
             named.LinkDiscord(new DiscordProfile { Id = "1", Name = "DiscordDan", AvatarUrl = "https://cdn.discordapp.com/embed/avatars/1.png" });
             Equal("", named.PostName(), "a linked name Discord refuses isn't used");
-            string note = named.PostNameNote("in Settings");
+            string note = named.PostNameNote(false);
             Check(note.Contains("doesn't allow your Discord name \"DiscordDan\"") && note.EndsWith("the webhook's own name."), "and the app says so: " + note);
-            named.LinkDiscord(new DiscordProfile { Id = "1", Name = "Tom & Jerry", AvatarUrl = "https://cdn.discordapp.com/embed/avatars/1.png" });
-            Equal("Posts are made under your Discord name, Tom & Jerry.", named.PostNameNote("above"), "the linked account's name");
-            named.Username = "Exile";
-            Equal("Posts are made under the name \"Exile\" typed above.", named.PostNameNote("above"), "a typed name wins, and says so");
-            named.Username = "Discord Deaths";
-            note = named.PostNameNote("above");
-            Check(note.StartsWith("Discord doesn't allow the name \"Discord Deaths\" typed above") && note.EndsWith("your Discord name, Tom & Jerry."), "a typed name Discord refuses: said, and the linked one is used: " + note);
-            named.Username = "@everyone";
-            note = named.PostNameNote("above");
+            named.LinkDiscord(new DiscordProfile { Id = "1", Name = "@everyone", AvatarUrl = "https://cdn.discordapp.com/embed/avatars/1.png" });
+            note = named.PostNameNote(false);
             Check(note.Contains("(names can't be \"everyone\" or \"here\")") && !note.Contains("clyde"), "the reason fits the name: " + note);
+            named.LinkDiscord(new DiscordProfile { Id = "1", Name = "Tom & Jerry", AvatarUrl = "https://cdn.discordapp.com/embed/avatars/1.png" });
+            Equal("Posts are made under your Discord name, Tom & Jerry.", named.PostNameNote(false), "the linked account's name");
 
             // Tray balloons show at most 255 characters: which name is used comes first, and it fits.
             var worst = new Settings();
-            worst.Username = "Discord " + new string('x', 90);
-            worst.LinkDiscord(new DiscordProfile { Id = "1", Name = "Clyde" + new string('y', 40), AvatarUrl = "https://cdn.discordapp.com/embed/avatars/1.png" });
-            string balloon = TrayApp.LinkedMessage(worst.DiscordName, worst);
-            Check(balloon.Length <= 255, "the balloon after linking fits, both names refused: " + balloon.Length);
+            worst.LinkDiscord(new DiscordProfile { Id = "1", Name = "Clyde" + new string('y', 200), AvatarUrl = "https://cdn.discordapp.com/embed/avatars/1.png" });
+            string balloon = DiscordLinker.LinkedMessage(worst.DiscordName, worst);
+            Check(balloon.Length <= 255, "the balloon after linking fits, the name refused: " + balloon.Length);
             Check(balloon.Contains("Posts are made under the webhook's own name. (Discord doesn't allow") && balloon.EndsWith("; see Settings.)"), "and says which name is used: " + balloon);
-            worst.Username = new string('z', 100);
-            balloon = TrayApp.LinkedMessage(worst.DiscordName, worst);
-            Check(balloon.Length <= 255 && balloon.EndsWith("\"" + new string('z', 29) + "...\" typed in Settings."), "a long name is shortened: " + balloon);
-            worst.Username = "Clyde " + new string('w', 90);
+            worst.LinkDiscord(new DiscordProfile { Id = "1", Name = new string('z', 200), AvatarUrl = "https://cdn.discordapp.com/embed/avatars/1.png" });
+            balloon = DiscordLinker.LinkedMessage(worst.DiscordName, worst);
+            Check(balloon.Length <= 255 && balloon.EndsWith("your Discord name, " + new string('z', 29) + "...."), "a long name is shortened: " + balloon);
             string linkedName = worst.DiscordName;
             worst.UnlinkDiscord();
-            balloon = TrayApp.UnlinkedMessage(linkedName, worst);
-            Check(balloon.Length <= 255 && balloon.EndsWith("; see Settings.)"), "the balloon after unlinking fits: " + balloon);
+            balloon = DiscordLinker.UnlinkedMessage(linkedName);
+            Check(balloon.Length <= 255 && balloon.StartsWith("Unlinked " + new string('z', 29) + "...") && balloon.EndsWith("the webhook's own name and picture again."), "the balloon after unlinking fits: " + balloon);
 
             using (var server = new MockDiscord())
             {
@@ -988,6 +2989,82 @@ namespace DeathRecapPoster.Tests
                 Check(login.Start(done) != null && PortFree(port), "no Discord application: doesn't start");
                 Pump(() => false, 200);
                 Equal(0, calls, "none of those call done");
+
+                // The link button (setup, the Settings tab, the tray menu): link, cancel, unlink.
+                var ls = new Settings();
+                var said = new List<string>();
+                bool lastProblem = false;
+                int saves = 0;
+                using (var ui = new Control())
+                {
+                    IntPtr uiHandle = ui.Handle;
+                    var linker = new DiscordLinker(ls, a => ui.BeginInvoke(a));
+                    linker.NewLogin = make;
+                    linker.Save = () => { saves++; return null; };
+                    linker.Updated = (message, isProblem) => { said.Add(message); lastProblem = isProblem; };
+                    linker.Click();
+                    Check(linker.Linking && said.Count == 1 && said[0] == DiscordLinker.BrowserMessage && !lastProblem, "a click starts linking in the browser");
+                    linker.Click();
+                    Check(!linker.Linking && said[said.Count - 1].Contains("cancelled") && !lastProblem && Pump(() => PortFree(port), 1000), "a second click cancels it");
+                    linker.Click();
+                    page = Browse(home + "?code=abc&state=" + Uri.EscapeDataString(QueryOf(opened)["state"]), out status);
+                    Check(Pump(() => ls.DiscordLinked, 3000) && !linker.Linking && ls.DiscordName == "Nelly" && saves == 1, "Authorize in the browser: linked and saved");
+                    Check(said[said.Count - 1].StartsWith("Linked to Discord as Nelly") && !lastProblem, "and said: " + said[said.Count - 1]);
+                    linker.Click();
+                    Check(!ls.DiscordLinked && saves == 2 && said[said.Count - 1].StartsWith("Unlinked Nelly") && !lastProblem, "a click on a linked account unlinks it: " + said[said.Count - 1]);
+                    linker.Click();
+                    Browse(home + "?error=access_denied&state=" + Uri.EscapeDataString(QueryOf(opened)["state"]), out status);
+                    Check(Pump(() => !linker.Linking, 3000) && !ls.DiscordLinked && lastProblem && said[said.Count - 1].StartsWith("Your Discord account wasn't linked"),
+                        "cancelled in Discord: said as a problem: " + said[said.Count - 1]);
+                    Equal(2, saves, "nothing saved when it isn't linked");
+                    var busy2 = new TcpListener(IPAddress.Loopback, port);
+                    busy2.Start();
+                    try
+                    {
+                        linker.Click();
+                        Check(!linker.Linking && lastProblem && said[said.Count - 1].Contains("Port " + port), "can't start: says why: " + said[said.Count - 1]);
+                    }
+                    finally
+                    {
+                        busy2.Stop();
+                    }
+                    linker.Click();
+                    Check(linker.Linking, "linking again");
+                    linker.Dispose();
+                    Check(!linker.Linking && Pump(() => PortFree(port), 1000), "closing the window cancels it");
+                    int count = said.Count;
+                    linker.Click();
+                    Check(said.Count == count && !linker.Linking, "and nothing more happens");
+
+                    // Linked, but the settings can't be saved: said as a problem, and the Settings tab
+                    // shows it rather than just "Linked as".
+                    var unsaved = new DiscordLinker(ls, a => ui.BeginInvoke(a));
+                    unsaved.NewLogin = make;
+                    unsaved.Save = () => "Couldn't save the settings: the disk is full.";
+                    unsaved.Updated = (message, isProblem) => { said.Add(message); lastProblem = isProblem; };
+                    unsaved.Click();
+                    Check(unsaved.Linking, "linking");
+                    Browse(home + "?code=abc&state=" + Uri.EscapeDataString(QueryOf(opened)["state"]), out status);
+                    Check(Pump(() => !unsaved.Linking, 3000) && ls.DiscordLinked && lastProblem && said[said.Count - 1] == "Couldn't save the settings: the disk is full.",
+                        "linked but not saved: said as a problem: " + said[said.Count - 1]);
+                    unsaved.Dispose();
+                    using (var panel = new SettingsPanel(false))
+                    {
+                        panel.ShowDiscord(ls);
+                        panel.ShowLinking(false, said[said.Count - 1]);
+                        Check(FindText(panel, "Unlink") && FindText(panel, "the disk is full") && !FindText(panel, "Linked as Nelly"), "the Settings tab: linked, and the save problem");
+                        panel.ShowLinking(true, null);
+                        Check(FindText(panel, "Cancel linking") && FindText(panel, DiscordLinker.BrowserMessage), "while linking: Cancel linking, and what to do in the browser");
+                        panel.ShowLinking(false, null);
+                        Check(FindText(panel, "Unlink") && FindText(panel, "Linked as Nelly") && !FindText(panel, "the disk is full"), "linked: Unlink, and the name");
+                        ls.UnlinkDiscord();
+                        panel.ShowDiscord(ls);
+                        panel.ShowLinking(false, "Your Discord account wasn't linked: access denied");
+                        Check(FindText(panel, "Link your Discord account...") && FindText(panel, "wasn't linked: access denied") && !FindText(panel, "Unlink"), "not linked after a problem: the button, and the problem");
+                        panel.ShowLinking(false, null);
+                        Check(FindText(panel, "Without it, they show the webhook's own name and picture."), "not linked: what's posted without one");
+                    }
+                }
             }
         }
 
@@ -1363,7 +3440,7 @@ namespace DeathRecapPoster.Tests
                     DeathView truth = mark == DeathScreen.SummaryTitle ? DeathView.Summary : DeathView.YouHaveDied;
                     double worst = 1, worstAt = 0, edge = 0;
                     int missed = 0;
-                    for (int k = 80; k <= 125; k++)
+                    for (int k = 80; k <= 125; k += 5)  // every 5% of interface size
                     {
                         double ui = k / 100.0;
                         using (Bitmap screen = DeathScreenOf(size.Width, size.Height, mark, ui, false))
@@ -1619,6 +3696,8 @@ namespace DeathRecapPoster.Tests
                 try
                 {
                     engine.FindGameWindow = () => game;
+                    OneWindow(engine);  // and only that window, never a real one
+                    engine.GameExe = h => null;  // a pretend window: no real game install behind it
                     engine.IsForeground = h => front && h == game;
                     engine.ClientRect = h => gameRect;
                     engine.CaptureScreen = (region, maxWidth) =>
@@ -1645,27 +3724,31 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => !engine.Checking, 5000), "the click is checked");
                     };
 
-                    // Text posts on: the death is posted at once, and watched from then on.
+                    // A death of yours isn't posted at the death: it's held until it's known how it ends,
+                    // and its death screen is watched from the death on.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 1, 5000), "death posted");
                     Death d = engine.Deaths[engine.Deaths.Count - 1];
                     Check(engine.Armed == d && engine.HookInstalled, "watched from the death on, with no wait");
-                    Pump(() => d.Status == "Posted", 2000);
+                    Check(d.TextHeld && d.Status == Engine.WaitingStatus, "held, waiting for the Death Summary: " + d.Status);
+                    Pump(() => false, 300);
+                    Equal(0, server.Count, "nothing posted at the death");
 
                     // YOU HAVE DIED after a click: it wasn't the Death Summary button, so it keeps watching.
                     click(DeathScreen.YouHaveDied);
                     Equal(1, captures, "one screenshot for the click");
                     Check(engine.Armed == d && engine.HookInstalled, "YOU HAVE DIED: still watching");
                     Check(d.DeathScreenSeen, "the death screen was seen");
-                    Equal(1, server.Count, "nothing posted");
-                    Equal("Posted", d.Status, "the status doesn't change");
+                    Pump(() => false, 200);
+                    Equal(0, server.Count, "nothing posted");
+                    Equal(Engine.WaitingStatus, d.Status, "the status doesn't change");
 
-                    // The Death Summary: posted, and the watching stops.
+                    // The Death Summary: the death is posted with it, in one message, and the watching stops.
                     click(DeathScreen.SummaryTitle);
                     Equal(2, captures, "one screenshot per click");
-                    Check(Pump(() => server.Count == 2, 5000), "the Death Summary is posted");
-                    Equal("PATCH", server.Last.Method, "added to the death's message");
+                    Check(Pump(() => server.Count == 1, 5000), "the Death Summary is posted");
+                    Equal("POST", server.Last.Method, "as the death's message");
+                    Check(server.Last.BodyText.Contains("Hero has been slain"), "which carries the death");
                     byte[] png = server.Last.Part("files[0]");
                     Check(png != null, "with the picture");
                     if (png != null)
@@ -1679,31 +3762,37 @@ namespace DeathRecapPoster.Tests
                     Check(engine.Armed == null && !engine.HookInstalled, "watching stops after the Death Summary");
                     Check(Pump(() => d.Status == "Posted with the Death Summary", 2000), "status: " + d.Status);
                     engine.OnClick(x, y, false);
-                    Pump(() => false, 200);
+                    Pump(() => false, 300);
                     Equal(2, captures, "no more screenshots for that death");
+                    Equal(1, server.Count, "and nothing more posted: one message for the death");
 
-                    // Neither after a click: you resurrected, so the watching stops and nothing more is posted.
+                    // Neither after a click: you resurrected without opening the Death Summary, so the
+                    // watching stops and the death is posted as text now.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 3, 5000), "second death posted");
                     d = engine.Deaths[engine.Deaths.Count - 1];
-                    Pump(() => d.Status == "Posted", 2000);
+                    Check(engine.Armed == d && d.Status == Engine.WaitingStatus, "second death watched: " + d.Status);
                     click(DeathScreen.YouHaveDied);
                     Check(engine.Armed == d, "still watching");
+                    Pump(() => false, 200);
+                    Equal(1, server.Count, "not posted while on the death screen");
                     click(null);
                     Check(engine.Armed == null && !engine.HookInstalled, "neither: you resurrected, so the watching stops");
-                    Equal(Engine.ResurrectedStatus, d.Status, "the death says so");
+                    Check(Pump(() => server.Count == 2, 5000), "and the death is posted now");
+                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero has been slain"), "as text");
+                    Check(Pump(() => d.Status == Engine.ResurrectedStatus, 2000), "the death says so, and why there's no Death Summary: " + d.Status);
                     Pump(() => false, 200);
-                    Equal(3, server.Count, "nothing more posted: the text was posted at the death");
+                    Equal(2, server.Count, "posted once");
 
                     // Right after the death, neither means the death screen isn't up yet.
                     engine.DeathAnimationMs = 60000;
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 4, 5000), "third death posted");
                     d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d, "third death watched");
                     click(null);
                     Check(engine.Armed == d && engine.HookInstalled, "neither during the death animation: still watching");
+                    Check(d.Status == Engine.WaitingStatus, "and not posted: " + d.Status);
                     click(DeathScreen.YouHaveDied);
                     // A click on the game's Death Screen Visibility box hides the death screen: not resurrecting.
                     RectangleF visBox = WhereGameDraws(DeathScreen.VisibilityBoxRef, gameRect.Width, gameRect.Height, 1);
@@ -1711,16 +3800,19 @@ namespace DeathRecapPoster.Tests
                     engine.OnClick(gameRect.Left + (int)(visBox.X + visBox.Width / 2), gameRect.Top + (int)(visBox.Y + visBox.Height / 2), false);
                     Check(Pump(() => !engine.Checking, 5000), "the click is checked");
                     Check(engine.Armed == d && engine.HookInstalled, "neither after a click on Death Screen Visibility: still watching");
+                    Check(d.Status == Engine.WaitingStatus, "and not posted: " + d.Status);
+                    Equal(2, server.Count, "nothing posted meanwhile");
                     click(null);
                     Check(engine.Armed == null, "once the death screen was seen, neither means you resurrected, however soon");
+                    Check(Pump(() => server.Count == 3, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "and the death is posted as text");
                     engine.DeathAnimationMs = 0;
 
                     // Clicks that don't count: software-generated, outside the game, with the game in the
                     // background, the click that brings the game to the front.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 5, 5000), "fourth death posted");
                     d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d && d.Status == Engine.WaitingStatus, "fourth death watched: " + d.Status);
                     int before = captures;
                     view = null;
                     engine.OnClick(x, y, true);
@@ -1731,7 +3823,7 @@ namespace DeathRecapPoster.Tests
                     front = true;
                     Pump(() => false, 300);
                     Equal(before, captures, "none of those take a screenshot");
-                    Check(engine.Armed == d, "or stop the watching");
+                    Check(engine.Armed == d && d.Status == Engine.WaitingStatus, "or stop the watching, or post the death");
 
                     // Clicks while one is being looked at don't take more screenshots.
                     s.CaptureDelayMs = 300;
@@ -1767,29 +3859,32 @@ namespace DeathRecapPoster.Tests
                     cover = 0;
                     Check(engine.Armed == d && engine.HookInstalled && d.Shots == 0 && !d.RecapPending, "DEATH SUMMARY half hidden: still watching, no screenshot kept");
                     Pump(() => false, 200);
-                    Equal(5, server.Count, "and nothing posted");
+                    Equal(3, server.Count, "and nothing posted");
+                    Equal(Engine.WaitingStatus, d.Status, "the death still waits");
                     // One blank screenshot may be a black frame of the game. Two in a row, it's how
                     // screenshots come out (exclusive fullscreen): the Death Summary can't be seen, so the
-                    // watching stops, and the app says how to fix it.
+                    // watching stops, the death is posted as text, and the app says how to fix it.
                     blank = true;
                     click(null);
-                    Check(engine.Armed == d && engine.LastError == null, "a blank screenshot: still watching, nothing said yet");
+                    Check(engine.Armed == d && engine.LastError == null && d.Status == Engine.WaitingStatus, "a blank screenshot: still watching, nothing said yet");
                     click(null);
                     blank = false;
                     Check(engine.Armed == null && !engine.HookInstalled, "two in a row: the watching stops");
                     Equal(Engine.BlankProblem, engine.LastError, "and it says how to fix it");
+                    Check(Pump(() => server.Count == 4, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "the death is posted as text");
+                    Check(Pump(() => d.Status == "Posted", 2000) && engine.LastError == Engine.BlankProblem, "the post that worked doesn't clear the screenshot problem: " + engine.LastError);
 
                     // The next death is watched as usual. The problem is said until a screenshot isn't blank.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 6, 5000), "fifth death posted");
                     d = engine.Deaths[engine.Deaths.Count - 1];
                     Check(engine.Armed == d && engine.HookInstalled, "watched");
-                    Check(Pump(() => d.Status == "Posted", 2000) && engine.LastError == Engine.BlankProblem, "the post that worked doesn't clear the screenshot problem: " + engine.LastError);
+                    Equal(Engine.BlankProblem, engine.LastError, "a new death doesn't clear the screenshot problem");
                     click(DeathScreen.YouHaveDied);
                     Check(engine.Armed == d && engine.LastError == null, "a screenshot that isn't blank clears it");
 
-                    // The watching ends while a screenshot is being checked: its result is dropped.
+                    // The watching ends while a screenshot is being checked: its result is dropped, and the
+                    // death, which left the death screen without its Death Summary, is posted as text.
                     slowMs = 400;
                     int c0 = captures;
                     view = DeathScreen.SummaryTitle;
@@ -1798,18 +3893,32 @@ namespace DeathRecapPoster.Tests
                     Append(log, D + "Generating level 10 area \"G1_4\" with seed 5\n");
                     engine.PollNow();
                     Check(engine.Armed == null && !engine.Checking, "leaving the death screen stops the watching");
+                    Check(Pump(() => server.Count == 5, 5000), "left the death screen: the death is posted");
                     Pump(() => false, 800);
                     slowMs = 0;
-                    Equal(6, server.Count, "and the late screenshot isn't posted");
+                    Equal(5, server.Count, "and the late screenshot isn't posted");
+                    Check(server.Last.Part("files[0]") == null && d.Shots == 0 && d.Status == "Posted", "the death is a text post: " + d.Status);
 
-                    // The text post fails, then the Death Summary is opened. While it's being posted, the
-                    // death can't be posted again: that message carries the death too.
+                    // The death's text post (when you resurrect) fails: said.
                     Append(log, P + ": Hero has been slain.\n");
+                    engine.PollNow();
+                    Death failedText = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == failedText && failedText.TextHeld && failedText.Status == Engine.WaitingStatus, "held and watched: " + failedText.Status);
+                    int f0 = server.Count;
+                    Pump(() => false, 300);
+                    Equal(f0, server.Count, "nothing posted at the death");
                     server.FailNext = 500;
+                    click(null);
+                    Check(Pump(() => failedText.Failed, 5000), "the text post failed");
+                    Check(engine.LastError != null && failedText.Status.StartsWith("Failed"), "and it's said: " + failedText.Status);
+                    Pump(() => false, 300);
+                    Equal(f0 + 1, server.Count, "one text post tried");
+                    Check(server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "the failed post was the death's text");
+                    // The next death's Death Summary is opened. While it's being posted, the death can't be
+                    // posted again: that message carries the death.
+                    Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
                     d = engine.Deaths[engine.Deaths.Count - 1];
-                    Check(Pump(() => d.Failed, 5000), "the text post failed");
-                    Check(engine.LastError != null, "and it's said");
                     int sent = server.Count;
                     server.DelayMs = 500;
                     click(DeathScreen.SummaryTitle);
@@ -1821,38 +3930,59 @@ namespace DeathRecapPoster.Tests
                     Pump(() => false, 300);
                     Equal(sent + 1, server.Count, "one message for that death");
                     Check(server.Last.Method == "POST" && server.Last.Part("files[0]") != null && server.Last.BodyText.Contains("Hero"), "the Death Summary, with the death");
-                    Check(!d.Failed && d.Status == "Posted with the Death Summary", "not failed any more: " + d.Status);
+                    Check(!d.Failed && d.Status == "Posted with the Death Summary", "status: " + d.Status);
                     Check(engine.LastError == null, "and the post that worked clears the last problem");
+                    // Post it again: the failed death is posted as text.
+                    engine.Retry(failedText);
+                    Check(Pump(() => server.Count == sent + 2, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "Post it again: posted as text");
+                    Check(Pump(() => failedText.Status == Engine.ResurrectedStatus, 2000) && !failedText.Failed, "not failed any more: " + failedText.Status);
 
-                    // Screenshots turned off while one is being checked: the watching stops, the result is dropped.
+                    // The death's one message, with its Death Summary, fails: said, and Post it again posts
+                    // the death as text.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == sent + 2, 5000), "death posted");
                     d = engine.Deaths[engine.Deaths.Count - 1];
-                    Pump(() => d.Status == "Posted", 2000);
+                    sent = server.Count;
+                    server.FailNext = 500;
+                    click(DeathScreen.SummaryTitle);
+                    Check(Pump(() => d.Failed, 5000) && d.Status.StartsWith("Failed: HTTP 500"), "the Death Summary post failed: " + d.Status);
+                    Check(engine.LastError != null && engine.Armed == null, "said, and the watching is over");
+                    Pump(() => false, 300);
+                    Equal(sent + 1, server.Count, "tried once");
+                    engine.Retry(d);
+                    Check(Pump(() => server.Count == sent + 2, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "Post it again: posted as text");
+                    Check(Pump(() => d.Status == "Posted", 2000) && !d.Failed && engine.LastError == null, "posted, the problem cleared: " + d.Status);
+
+                    // The watched character is removed from your characters while a screenshot is being
+                    // checked: the watching stops, the late screenshot is dropped, and the death, no
+                    // longer yours, isn't posted as text either.
+                    Append(log, P + ": Hero has been slain.\n");
+                    engine.PollNow();
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d && d.Status == Engine.WaitingStatus, "watched: " + d.Status);
+                    int k = server.Count;
                     slowMs = 400;
                     c0 = captures;
                     view = DeathScreen.SummaryTitle;
                     engine.OnClick(x, y, false);
                     Check(Pump(() => captures > c0, 3000), "a screenshot is being taken");
-                    s.CaptureOnRecapClick = false;
+                    s.Characters.Remove("Hero");
                     engine.ApplySettings(s);
-                    Check(engine.Armed == null && !engine.Checking && !engine.HookInstalled, "turning screenshots off stops the watching");
+                    Check(engine.Armed == null && !engine.Checking && !engine.HookInstalled, "no longer your character: the watching stops");
                     Pump(() => false, 800);
                     slowMs = 0;
-                    Equal(sent + 2, server.Count, "and the late screenshot isn't posted");
-                    s.CaptureOnRecapClick = true;
+                    Equal(k, server.Count, "neither the late screenshot nor the text is posted");
+                    Check(d.Shots == 0 && !d.RecapPending && d.Status == "Not posted", "and it says so: " + d.Status);
+                    s.Characters.Add("Hero");
                     engine.ApplySettings(s);
 
-                    // Text posts off: a death waits for its Death Summary, or is posted as text when it ends without one.
-                    s.PostTextOnDeath = false;
-                    engine.ApplySettings(s);
+                    // A death waits for its Death Summary, or is posted as text when it ends without one.
                     int n = server.Count;
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
                     d = engine.Deaths[engine.Deaths.Count - 1];
                     Pump(() => false, 300);
-                    Equal(n, server.Count, "text posts off: nothing posted at the death");
+                    Equal(n, server.Count, "nothing posted at the death");
                     Equal(Engine.WaitingStatus, d.Status, "it waits for the Death Summary");
                     click(DeathScreen.SummaryTitle);
                     Check(Pump(() => server.Count == n + 1, 5000), "the Death Summary is posted");
@@ -1868,7 +3998,7 @@ namespace DeathRecapPoster.Tests
                     click(null);
                     Check(Pump(() => server.Count == n + 2, 5000), "resurrected without it: posted as text now");
                     Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "a text post");
-                    Check(Pump(() => d.Status == "Posted", 2000), "status: " + d.Status);
+                    Check(Pump(() => d.Status == Engine.ResurrectedStatus, 2000), "status: " + d.Status);
 
                     // Screenshots come out blank: the Death Summary can't be seen, so after two in a row the
                     // death is posted as text at once, and the problem is still said after that post.
@@ -1893,7 +4023,8 @@ namespace DeathRecapPoster.Tests
                     Check(Pump(() => server.Count == n + 4, 5000) && engine.Armed == null, "the next death too");
                     n += 2;
 
-                    // Leaving the death screen, running out of time, the next death, a game restart: posted as text too.
+                    // Leaving the death screen, running out of time, the next death, a game restart, reading
+                    // the game log again: posted as text too.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
                     Append(log, D + "Generating level 10 area \"G1_4\" with seed 6\n");
@@ -1916,6 +4047,19 @@ namespace DeathRecapPoster.Tests
                     Append(log, "2026/12/02 18:05:00 ***** LOG FILE OPENING *****\n");
                     engine.PollNow();
                     Check(Pump(() => server.Count == n + 6, 5000), "a game restart: posted as text");
+                    Append(log, P + ": Hero has been slain.\n");
+                    engine.PollNow();
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d && d.Status == Engine.WaitingStatus, "watched");
+                    string log2 = Path.Combine(root, "engine-screen-client-2.txt");
+                    File.Copy(log, log2, true);
+                    s.LogPath = log2;
+                    engine.ApplySettings(s);
+                    Check(engine.Armed == null && !engine.HookInstalled, "another game log chosen: the watching stops");
+                    Check(Pump(() => server.Count == n + 7, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "reading the game log again: posted as text");
+                    Check(Pump(() => !engine.Priming && engine.LogPath == log2, 3000), "and the other log is followed");
+                    Check(Pump(() => d.Status == "Posted", 2000), "status: " + d.Status);
+                    log = log2;
 
                     // Another of your characters dies while one death is watched: its Death Summary can't
                     // be watched for too, so it's posted as text at once.
@@ -1933,7 +4077,7 @@ namespace DeathRecapPoster.Tests
                     Check(engine.Armed == hero && hero.Status == Engine.WaitingStatus, "Hero's death is still watched");
 
                     // A name not known yet dies there too (someone else, most likely), and you say it's
-                    // yours: posted as text now, although text posts are off.
+                    // yours: posted as text now, as it isn't watched for its Death Summary.
                     Append(log, P + ": Mystery has been slain.\n");
                     engine.PollNow();
                     Death mystery = engine.Deaths[engine.Deaths.Count - 1];
@@ -1941,6 +4085,7 @@ namespace DeathRecapPoster.Tests
                     Equal(m + 1, server.Count, "not posted");
                     engine.MakeMine("Mystery", mystery);
                     Check(Pump(() => server.Count == m + 2, 5000) && server.Last.BodyText.Contains("Mystery"), "said to be yours: posted as text");
+                    Check(engine.Armed == hero, "Hero's death is still the one watched");
                     click(null);
                     Check(Pump(() => server.Count == m + 3, 5000) && server.Last.BodyText.Contains("Hero"), "and Hero's, resurrected without the Death Summary, as text");
 
@@ -1987,56 +4132,150 @@ namespace DeathRecapPoster.Tests
                     Check(server.Last.Part("files[0]") != null && alt.Status == "Posted with the Death Summary", "the Death Summary: " + alt.Status);
                     Equal(deleted, server.DeletedCount, "nothing deleted");
 
-                    // Neither text posts nor screenshots: deaths are only listed, not posted.
-                    s.CaptureOnRecapClick = false;
-                    engine.ApplySettings(s);
-                    m = server.Count;
-                    Append(log, P + ": Hero has been slain.\n");
-                    engine.PollNow();
-                    d = engine.Deaths[engine.Deaths.Count - 1];
-                    Append(log, D + "Generating level 10 area \"G1_4\" with seed 10\n");
-                    engine.PollNow();
-                    Pump(() => false, 300);
-                    Equal(m, server.Count, "with both off, nothing is posted, even after leaving");
-                    Equal("Text posts are off", d.Status, "and the death says why");
-                    // Taken for another player's, then said to be yours again: still only listed. But the
-                    // death you pick is posted, as the menu says.
+                    // A death not on Discord yet (watched for its Death Summary) taken back as another
+                    // player's: the watching stops, and there's nothing to remove. Said to be yours again:
+                    // posted as text right away, as it isn't watched any more.
                     s.Characters.Add("Spare");
                     engine.ApplySettings(s);
+                    Append(log, D + "Generating level 10 area \"G1_4\" with seed 12\n");
+                    engine.PollNow();
                     Append(log, P + ": Spare has been slain.\n");
                     engine.PollNow();
-                    Death spare1 = engine.Deaths[engine.Deaths.Count - 1];
-                    Append(log, P + ": Spare has been slain.\n");
-                    engine.PollNow();
-                    Death spare2 = engine.Deaths[engine.Deaths.Count - 1];
-                    Check(spare1 != spare2 && spare2.Status == "Text posts are off", "Spare's deaths are listed: " + spare2.Status);
+                    Death spare = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == spare && spare.Status == Engine.WaitingStatus, "Spare's death is watched: " + spare.Status);
+                    m = server.Count;
+                    deleted = server.DeletedCount;
                     engine.MakeOther("Spare");
-                    Check(spare1.Retracted && spare2.Retracted, "taken back");
+                    Check(spare.Retracted && engine.Armed == null && !engine.HookInstalled, "taken back: the watching stops");
+                    Pump(() => false, 300);
+                    Check(spare.Status == "Other player, not posted" && server.Count == m && server.DeletedCount == deleted, "nothing posted or removed: " + spare.Status);
                     engine.MakeMine("Spare", null);
+                    Check(!spare.Retracted && engine.Armed == null, "said to be yours again: not watched again");
+                    Check(Pump(() => server.Count == m + 1, 5000) && server.Last.BodyText.Contains("Spare") && server.Last.Part("files[0]") == null, "posted as text right away");
+                    Check(Pump(() => spare.Status == "Posted", 2000), "status: " + spare.Status);
                     Pump(() => false, 300);
-                    Check(!spare1.Retracted && spare1.Status == "Text posts are off" && spare2.Status == "Text posts are off", "said to be yours again: listed, not posted: " + spare1.Status);
-                    Equal(m, server.Count, "nothing posted");
-                    engine.MakeOther("Spare");
-                    engine.MakeMine("Spare", spare2);
-                    Check(Pump(() => server.Count == m + 1, 5000), "the one you picked is posted");
-                    Pump(() => false, 300);
-                    Equal(m + 1, server.Count, "only that one");
-                    Check(server.Last.BodyText.Contains("Spare") && server.Last.Part("files[0]") == null && spare1.Status == "Text posts are off", "as text; the other stays listed");
-                    s.CaptureOnRecapClick = true;
-                    engine.ApplySettings(s);
+                    Equal(m + 1, server.Count, "once");
 
-                    // Paused meanwhile: not posted.
+                    // Taken back as another player's while its Death Summary is being sent, and the send
+                    // fails: it's another player's death that never got to Discord, not a failed post.
+                    s.Characters.Add("Lender");
+                    engine.ApplySettings(s);
+                    Append(log, D + "Generating level 10 area \"G1_4\" with seed 13\n");
+                    engine.PollNow();
+                    Append(log, P + ": Lender has been slain.\n");
+                    engine.PollNow();
+                    Death lender = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == lender && lender.Character == "Lender", "Lender's death is watched");
+                    Pump(() => false, 300);
+                    m = server.Count;
+                    deleted = server.DeletedCount;
+                    string failNote = null;
+                    Action<string, bool> onNote = (message, isError) => { if (isError) failNote = message; };
+                    engine.Notify += onNote;
+                    server.DelayMs = 500;
+                    server.FailNext = 500;
+                    click(DeathScreen.SummaryTitle);
+                    Check(lender.RecapPending && Pump(() => server.Count == m + 1, 3000), "its Death Summary is being sent");
+                    engine.MakeOther("Lender");
+                    Check(Pump(() => !lender.RecapPending, 5000) && Pump(() => lender.Status == "Other player, not posted", 3000), "the send failed meanwhile: another player's, not posted: " + lender.Status);
+                    server.DelayMs = 0;
+                    engine.Notify -= onNote;
+                    Check(!lender.Failed && failNote == null && (engine.LastError == null || !engine.LastError.Contains("HTTP 500")), "not a failed post: no red row, no balloon, no last problem");
+                    Equal(deleted, server.DeletedCount, "nothing to remove");
+                    engine.MakeMine("Lender", null);
+                    Check(Pump(() => server.Count == m + 2, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Lender"), "said to be yours again: posted as text");
+                    Check(Pump(() => lender.Status == "Posted", 2000), "status: " + lender.Status);
+
+                    // The same with its text post: you resurrected without opening the Death Summary, and
+                    // the death is taken back while its text is being sent, which fails.
+                    s.Characters.Add("Borrower");
+                    engine.ApplySettings(s);
+                    Append(log, D + "Generating level 10 area \"G1_4\" with seed 14\n");
+                    engine.PollNow();
+                    Append(log, P + ": Borrower has been slain.\n");
+                    engine.PollNow();
+                    Death borrower = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == borrower && borrower.Character == "Borrower", "Borrower's death is watched");
+                    Pump(() => false, 300);
+                    m = server.Count;
+                    deleted = server.DeletedCount;
+                    failNote = null;
+                    engine.Notify += onNote;
+                    server.DelayMs = 500;
+                    server.FailNext = 500;
+                    click(null);
+                    Check(Pump(() => server.Count == m + 1, 3000) && borrower.PostPending && server.Last.Part("files[0]") == null, "you resurrected: its text is being sent");
+                    engine.MakeOther("Borrower");
+                    Check(Pump(() => !borrower.PostPending, 5000) && Pump(() => borrower.Status == "Other player, not posted", 3000), "the send failed meanwhile: another player's, not posted: " + borrower.Status);
+                    server.DelayMs = 0;
+                    engine.Notify -= onNote;
+                    Check(!borrower.Failed && failNote == null && (engine.LastError == null || !engine.LastError.Contains("HTTP 500")), "not a failed post: no red row, no balloon, no last problem");
+                    Equal(deleted, server.DeletedCount, "nothing to remove");
+
+                    // No webhook: a death is still watched, and says it isn't posted. Opening its Death
+                    // Summary leaves it failed, so Post it again posts it as text once there's a webhook.
+                    string savedHook = s.WebhookUrl;
+                    s.WebhookUrl = "";
+                    engine.ApplySettings(s);
                     n = server.Count;
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
                     d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d && d.TextHeld && !d.Failed && d.Status == Engine.NoWebhookStatus, "no webhook: watched, and it says it isn't posted: " + d.Status);
+                    s.WebhookUrl = savedHook;
+                    engine.ApplySettings(s);
+                    Check(engine.Armed == d && d.Status == Engine.WaitingStatus, "a webhook set while it's watched: it waits for the Death Summary: " + d.Status);
+                    s.WebhookUrl = "";
+                    engine.ApplySettings(s);
+                    Check(engine.Armed == d && d.Status == Engine.NoWebhookStatus, "and cleared again: " + d.Status);
+                    click(DeathScreen.SummaryTitle);
+                    Check(Pump(() => d.Failed, 5000) && d.Status == Engine.NoWebhookStatus && engine.Armed == null && !d.RecapPending, "the Death Summary opened: not posted, and failed: " + d.Status);
+                    Pump(() => false, 300);
+                    Equal(n, server.Count, "nothing sent without a webhook");
+                    s.WebhookUrl = savedHook;
+                    engine.ApplySettings(s);
+                    engine.Retry(d);
+                    Check(Pump(() => server.Count == n + 1 && d.Status == "Posted", 5000) && !d.Failed, "Post it again once there's a webhook: posted: " + d.Status);
+                    Check(server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "as text");
+
+                    // No webhook, and paused while the death is watched: it says it isn't posted because of
+                    // the pause, as it does with a webhook.
+                    s.WebhookUrl = "";
+                    engine.ApplySettings(s);
+                    Append(log, P + ": Hero has been slain.\n");
+                    engine.PollNow();
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d && d.Status == Engine.NoWebhookStatus, "no webhook: watched: " + d.Status);
                     engine.Paused = true;
+                    Check(engine.Armed == null && d.Status == "Not posted (paused)" && !d.Failed, "paused: it says so: " + d.Status);
+                    engine.Paused = false;
+                    s.WebhookUrl = savedHook;
+                    engine.ApplySettings(s);
+
+                    // Paused while a death is watched: the watching stops, and it isn't posted.
+                    n = server.Count;
+                    Append(log, P + ": Hero has been slain.\n");
+                    engine.PollNow();
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d, "watched");
+                    engine.Paused = true;
+                    Check(engine.Armed == null && !engine.HookInstalled, "pausing stops the watching");
                     Pump(() => false, 300);
                     Equal(n, server.Count, "paused: not posted");
-                    Equal("Text posts are off", d.Status, "and it says why");
+                    Equal("Not posted (paused)", d.Status, "and it says why");
+                    // A death while paused: neither watched nor posted.
+                    Append(log, P + ": Hero has been slain.\n");
+                    engine.PollNow();
+                    Death whilePaused = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(whilePaused != d && engine.Armed == null && !engine.HookInstalled, "a death while paused isn't watched");
+                    Pump(() => false, 300);
+                    Check(server.Count == n && whilePaused.Status == "Not posted (paused)", "nor posted: " + whilePaused.Status);
                     engine.Paused = false;
+                    Pump(() => false, 300);
+                    Check(server.Count == n && engine.Armed == null, "unpausing doesn't post the deaths of the pause");
 
-                    // Quitting while a screenshot is being checked: nothing more is posted, nothing breaks.
+                    // Quitting while a screenshot is being checked: the screenshot is dropped, and the death
+                    // is posted as text before the app ends, so it still gets to Discord.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
                     Death w = engine.Armed;
@@ -2046,11 +4285,16 @@ namespace DeathRecapPoster.Tests
                     view = DeathScreen.SummaryTitle;
                     engine.OnClick(x, y, false);
                     Check(Pump(() => captures > c0, 3000), "a screenshot is being taken");
+                    server.DelayMs = 600;  // Discord is slow to answer
                     engine.Dispose();  // quitting
+                    server.DelayMs = 0;
+                    Equal(n + 1, server.Count, "quit meanwhile: the death is sent before quitting finishes");
+                    Check(w.MessageId != null, "and Discord's answer is waited for");
+                    Check(server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "as text");
                     Pump(() => false, 800);
                     slowMs = 0;
-                    Equal(n, server.Count, "quit meanwhile: the late screenshot isn't posted");
-                    Check(w.Shots == 0 && !w.RecapPending && w.Status == Engine.WaitingStatus, "nor looked at: " + w.Status);
+                    Equal(n + 1, server.Count, "and the late screenshot isn't posted");
+                    Check(w.Shots == 0 && !w.RecapPending && !w.TextHeld, "nor looked at: " + w.Status);
                 }
                 finally
                 {
@@ -2084,6 +4328,8 @@ namespace DeathRecapPoster.Tests
                 {
                     bool foreground = true;
                     engine.FindGameWindow = () => new IntPtr(4242);
+                    OneWindow(engine);  // and only that window, never a real one
+                    engine.GameExe = h => null;  // a pretend window: no real game install behind it
                     engine.IsForeground = h => foreground && h == new IntPtr(4242);
                     engine.ClientRect = h => gameRect;
                     engine.CaptureScreen = (region, maxWidth) =>
@@ -2101,16 +4347,19 @@ namespace DeathRecapPoster.Tests
                     engine.Start();
                     Check(Pump(() => !engine.Priming && engine.LogPath != null, 3000), "priming finished");
                     Equal("Watching for deaths", engine.Headline, "headline");
+                    // A text post (no picture) of a character's death, as the last message.
+                    Func<string, bool> textPost = name => server.Last != null && server.Last.Method == "POST" && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains(name);
 
+                    // A death of yours isn't posted at the death: it waits to see how the death ends.
                     Append(log, D + "Generating level 65 area \"MapDecay\" with seed 2\n" + P + "[SCENE] Set Source [Decay]\n" + P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 1, 5000), "death posted");
                     Death d = engine.Deaths.Count > 0 ? engine.Deaths[engine.Deaths.Count - 1] : null;
                     Check(d != null && d.Character == "Hero" && d.Number == 1 && d.Owner == DeathOwner.Mine, "death recorded");
-                    Check(server.Last.BodyText.Contains("in **Decay** (area level 65)"), "posted text");
                     Check(engine.Armed == d && engine.HookInstalled, "armed with the mouse hook installed");
-                    Pump(() => d.Status == "Posted", 2000);
-                    Equal("Posted", d.Status, "status after posting");
+                    Pump(() => false, 300);
+                    Equal(0, server.Count, "nothing posted at the death");
+                    Check(d.TextHeld && d.Status == Engine.WaitingStatus, "it waits for the Death Summary: " + d.Status);
+                    Equal("Watching your death screen for the Death Summary", engine.Headline, "headline while watching");
 
                     Rectangle area = gameRect;
                     int bx = area.Left + area.Width / 2, by = area.Top + area.Height / 2;
@@ -2120,14 +4369,16 @@ namespace DeathRecapPoster.Tests
                     engine.OnClick(bx, by, false);
                     foreground = true;
                     Pump(() => false, 400);
-                    Equal(1, server.Count, "injected, outside and background clicks ignored");
+                    Equal(0, server.Count, "injected, outside and background clicks ignored");
                     Equal(0, d.Shots, "no screenshot yet");
 
+                    // The Death Summary opened: the death is posted then, as one message with the screenshot.
                     engine.OnClick(bx, by, false);
-                    Check(Pump(() => server.Count == 2, 5000), "screenshot posted after a real click");
+                    Check(Pump(() => server.Count == 1, 5000), "posted after a real click on the Death Summary button");
                     MockDiscord.Req r = server.Last;
-                    Equal("PATCH", r.Method, "screenshot edits the death message");
-                    Equal("/api/webhooks/1/tok/messages/1", r.Target, "edits the right message");
+                    Equal("POST", r.Method, "one new message, not an edit");
+                    Equal("/api/webhooks/1/tok?wait=true", r.Target, "to the webhook");
+                    Check(r.BodyText.Contains("in **Decay** (area level 65)"), "the message carries the death's text");
                     Check(r.BodyText.Contains("attachment://death-summary.png"), "embed shows the image");
                     byte[] png = r.Part("files[0]");
                     Check(png != null && png.Length > 0, "png part present");
@@ -2144,39 +4395,48 @@ namespace DeathRecapPoster.Tests
                     Check(engine.Armed == null && !engine.HookInstalled, "disarmed after the screenshot, hook removed");
                     Pump(() => d.Status == "Posted with the Death Summary", 2000);
                     Equal("Posted with the Death Summary", d.Status, "status after the screenshot");
+                    Check(d.RecapMessageId != null && d.MessageId == null, "that message is the death's only one");
                     engine.OnClick(bx, by, false);
                     Pump(() => false, 300);
-                    Equal(2, server.Count, "only one screenshot per death");
+                    Equal(1, server.Count, "only one screenshot per death, and one message");
 
-                    // Respawn before clicking: disarmed, nothing captured.
+                    // Respawn before clicking: disarmed, nothing captured; the death is posted as text then.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 3, 5000), "second death posted");
-                    Check(engine.Armed != null, "armed again");
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d, "armed again");
                     engine.DeathAnimationMs = 60000;
                     shows = null;
                     engine.OnClick(area.Left + 5, area.Top + 5, false);
                     Pump(() => !engine.Checking, 5000);
-                    Check(engine.Armed != null, "a click right after the death, before the death screen is up, doesn't stop the watching");
+                    Check(engine.Armed == d, "a click right after the death, before the death screen is up, doesn't stop the watching");
                     engine.DeathAnimationMs = 0;
                     shows = DeathScreen.SummaryTitle;
+                    Pump(() => false, 300);
+                    Equal(1, server.Count, "second death not posted while it's watched");
                     Append(log, D + "Generating level 65 area \"MapDecay\" with seed 3\n");
                     engine.PollNow();
                     Check(engine.Armed == null && !engine.HookInstalled, "area change disarms");
+                    Check(Pump(() => server.Count == 2, 5000), "and the death is posted then");
+                    Check(textPost("Hero"), "as text");
+                    Check(Pump(() => d.Status == "Posted", 2000), "status: " + d.Status);
                     Equal(2, engine.Deaths[engine.Deaths.Count - 1].Number, "session count");
 
                     // The capture is skipped if the game isn't in front when it's due.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 4, 5000), "third death posted");
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d, "third death watched");
                     engine.OnClick(bx, by, false);
                     foreground = false;
                     Pump(() => false, 500);
                     foreground = true;
-                    Equal(4, server.Count, "no capture when the game lost focus");
+                    Equal(2, server.Count, "no capture when the game lost focus, and nothing posted");
+                    Check(engine.Armed == d && d.Shots == 0, "still watching");
 
-                    // Resurrect: neither text is on the screenshot after the click, so the watching stops.
-                    // Clicks outside the game, and the click that brings it to the front, don't count.
+                    // Resurrect: neither text is on the screenshot after the click, so the watching stops
+                    // and the death is posted as text. Clicks outside the game, and the click that brings
+                    // it to the front, don't count.
                     shows = null;
                     engine.OnClick(area.Right + 50, area.Top + 5, false);
                     Check(engine.Armed != null && engine.HookInstalled && !engine.Checking, "a click outside the game window doesn't count");
@@ -2184,20 +4444,34 @@ namespace DeathRecapPoster.Tests
                     Check(engine.Armed != null && !engine.Checking, "nor the click that brings the game to the front");
                     engine.OnClick(area.Left + 5, area.Top + 5, false, new IntPtr(4242));
                     Check(Pump(() => engine.Armed == null && !engine.HookInstalled, 5000), "a click after which neither text is on screen (Resurrect) stops the watching");
+                    Check(Pump(() => server.Count == 3, 5000), "and the death is posted then");
+                    Check(textPost("Hero"), "as text");
+                    Check(Pump(() => d.Status == Engine.ResurrectedStatus, 2000), "status: " + d.Status);
                     Pump(() => false, 300);
-                    Equal(4, server.Count, "and nothing is posted");
+                    Equal(3, server.Count, "once");
                     shows = DeathScreen.SummaryTitle;
 
-                    // Edit fails: the screenshot is posted as a new message.
-                    engine.Disarm("test");
+                    // The message with the Death Summary fails: the death says so, and posting it again
+                    // posts it as text (the screenshot is gone).
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == 5, 5000), "fourth death posted");
-                    server.FailNext = 404;
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d, "fourth death watched");
+                    Pump(() => false, 300);
+                    Equal(3, server.Count, "fourth death not posted at the death");
+                    server.FailNext = 500;
                     engine.OnClick(bx, by, false);
-                    Check(Pump(() => server.Count == 7, 5000), "edit failed, then a new message");
-                    Equal("POST", server.Last.Method, "fallback is a new post");
-                    Check(server.Last.Part("files[0]") != null, "fallback carries the image");
+                    Check(Pump(() => d.Failed, 5000), "the message with the Death Summary failed");
+                    Check(server.Count == 4 && server.Last.Method == "POST" && server.Last.Part("files[0]") != null, "it was one new message, with the picture");
+                    Check(d.Status.StartsWith("Failed: HTTP 500") && engine.LastError != null, "said on the death and as the last problem: " + d.Status);
+                    Check(engine.Armed == null && !engine.HookInstalled, "the watching stopped with the screenshot");
+                    Pump(() => false, 300);
+                    Equal(4, server.Count, "not posted again by itself");
+                    Check(d.Failed && d.Status.StartsWith("Failed: "), "still failed until you post it again: " + d.Status);
+                    engine.Retry(d);
+                    Check(Pump(() => server.Count == 5 && d.Status == "Posted", 5000), "posting it again works: " + d.Status);
+                    Check(textPost("Hero"), "as text");
+                    Check(!d.Failed && engine.LastError == null, "not failed any more");
 
                     // Other people.
                     int before = server.Count;
@@ -2211,64 +4485,99 @@ namespace DeathRecapPoster.Tests
                     Check(settingsChanges > changesBefore, "settings change reported");
                     Death last = engine.Deaths[engine.Deaths.Count - 1];
                     Equal(DeathOwner.OtherPlayer, last.Owner, "listed as other player");
+                    Check(engine.Armed == null, "and not watched");
 
                     // New characters are added automatically.
                     int sessionBefore = engine.SessionDeaths;
                     Append(log, D + "Generating level 1 area \"G1_1\" with seed 9\n" + P + ": Alt_Char has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 1, 5000), "new character's death posted");
                     Check(s.IsMine("Alt_Char") && s.AutoAdded.Contains("Alt_Char"), "new character added automatically");
                     Check(engine.Armed != null && engine.Armed.Character == "Alt_Char", "a new character's first death gets its screenshot too");
+                    Pump(() => false, 300);
+                    Equal(before, server.Count, "new character's death not posted at the death");
 
                     // Your character dies in the same area: the name added before it was someone else,
                     // and so is someone new dying after you.
                     Append(log, P + ": Hero has been slain.\n" + P + ": Partyguy has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 2, 5000), "your death posted");
                     Pump(() => false, 300);
-                    Equal(before + 2, server.Count, "the other death isn't posted");
+                    Equal(before, server.Count, "neither your death nor the other one is posted at the death");
                     Check(engine.Armed != null && engine.Armed.Character == "Hero", "your death is the one watched");
                     Check(!s.IsMine("Partyguy") && s.IsOther("Partyguy"), "remembered as another player");
                     Equal(DeathOwner.OtherPlayer, engine.Deaths[engine.Deaths.Count - 1].Owner, "listed as another player");
                     Check(s.IsOther("Alt_Char") && !s.IsMine("Alt_Char"), "the name that died in your area before you is another player");
                     Death altDeath = engine.Deaths.Find(x => x.Character == "Alt_Char");
-                    Check(Pump(() => server.DeletedCount == 1 && altDeath.Status == "Removed from Discord: another player", 5000), "and its post is deleted from Discord: " + altDeath.Status);
-                    Check(altDeath.Owner == DeathOwner.OtherPlayer && altDeath.MessageId == null, "listed as another player's");
+                    Check(altDeath.Owner == DeathOwner.OtherPlayer && altDeath.Retracted && altDeath.MessageId == null && altDeath.RecapMessageId == null, "listed as another player's");
+                    Pump(() => false, 300);
+                    Check(altDeath.Status == "Other player, not posted" && server.DeletedCount == 0, "it was never posted, so nothing is deleted: " + altDeath.Status);
                     Equal(sessionBefore + 1, engine.SessionDeaths, "a death taken back isn't counted in the session");
-                    engine.Disarm("test");
 
                     // A name added before, dying again: a name never seen dying right after it isn't
-                    // added, since one of the two isn't you.
+                    // added, since one of the two isn't you. Leaving the area ends your death above.
                     Append(log, D + "Generating level 3 area \"G1_3\" with seed 11\n" + P + ": Alt2 has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 3, 5000), "Alt2 posted");
+                    Check(Pump(() => server.Count == before + 1, 5000), "leaving the area: your death is posted");
+                    Check(textPost("Hero"), "as text");
+                    Check(engine.Armed != null && engine.Armed.Character == "Alt2", "Alt2 watched");
+                    Death alt2First = engine.Armed;
+                    Pump(() => false, 300);
+                    Equal(before + 1, server.Count, "Alt2 not posted at the death");
                     Append(log, D + "Generating level 4 area \"G1_4\" with seed 12\n" + P + ": Alt2 has been slain.\n" + P + ": Mystery has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 4, 5000), "Alt2 posted again");
+                    Check(Pump(() => server.Count == before + 2, 5000), "leaving the area: Alt2's first death is posted");
+                    Check(textPost("Alt2"), "as text");
+                    Check(Pump(() => alt2First.Status == "Posted" && alt2First.MessageId != null, 2000), "status: " + alt2First.Status);
+                    string alt2Message = alt2First.MessageId;
                     Pump(() => false, 300);
-                    Equal(before + 4, server.Count, "Mystery isn't posted");
+                    Equal(before + 2, server.Count, "Alt2's second death isn't posted at the death, and Mystery isn't posted");
                     Death mystery = engine.Deaths[engine.Deaths.Count - 1];
                     Check(mystery.Character == "Mystery" && mystery.Owner == DeathOwner.Unsure && mystery.Status.Contains("probably another player"), "listed as unsure: " + mystery.Status);
                     Check(!s.IsMine("Mystery") && !s.IsOther("Mystery"), "and not remembered either way");
-                    Check(engine.Armed != null && engine.Armed.Character == "Alt2", "Alt2's death is still the one watched");
+                    Check(engine.Armed != null && engine.Armed.Character == "Alt2" && engine.Armed != alt2First, "Alt2's death is still the one watched");
+                    Death alt2Second = engine.Armed;
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 5, 5000), "your death posted");
                     Check(s.IsOther("Alt2"), "Alt2 died in the same area as your character, so it's another player");
                     Check(s.IsOther("Mystery"), "so is the name held back");
                     Check(engine.Armed != null && engine.Armed.Character == "Hero", "your death takes over the watching");
-                    Check(Pump(() => server.DeletedCount == 3, 5000), "both of Alt2's posts are deleted");
+                    Check(Pump(() => server.DeletedCount == 1, 5000), "Alt2's posted death is deleted");
+                    Pump(() => false, 300);
+                    Equal(1, server.DeletedCount, "only that one: Alt2's watched death was never posted");
+                    lock (server.Deleted) Check(server.Deleted.Contains(alt2Message), "its text message is the one deleted");
+                    Check(Pump(() => alt2First.Status == "Removed from Discord: another player", 5000) && alt2First.Retracted && alt2First.MessageId == null, "and it says so: " + alt2First.Status);
+                    Check(alt2Second.Retracted && alt2Second.Status == "Other player, not posted", "and isn't posted now: " + alt2Second.Status);
+                    Equal(before + 2, server.Count, "nor is your death yet");
 
-                    // A quest reward: the name is yours, and the names added before it that died in this area aren't.
+                    // A quest reward: the name is yours, and the names added before it that died in this area
+                    // aren't: a death of them that's on Discord is deleted, one watched isn't watched any more.
                     Append(log, D + "Generating level 5 area \"G1_5\" with seed 13\n" + P + ": Pal has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 6, 5000), "Pal posted");
+                    Check(Pump(() => server.Count == before + 3, 5000), "leaving the area: your death is posted");
+                    Check(textPost("Hero"), "as text");
                     Check(engine.Armed != null && engine.Armed.Character == "Pal", "Pal watched");
+                    Death pal = engine.Armed;
+                    shows = null;
+                    engine.OnClick(area.Left + 5, area.Top + 5, false);
+                    Check(Pump(() => engine.Armed == null && server.Count == before + 4, 5000), "Pal resurrected: its death is posted");
+                    Check(textPost("Pal") && Pump(() => pal.Status == Engine.ResurrectedStatus && pal.MessageId != null, 2000), "as text: " + pal.Status);
+                    shows = DeathScreen.SummaryTitle;
+                    string palMessage = pal.MessageId;
+                    Append(log, P + ": Pal2 has been slain.\n");
+                    engine.PollNow();
+                    Check(s.IsMine("Pal2") && engine.Armed != null && engine.Armed.Character == "Pal2", "Pal2 added and watched");
+                    Death pal2 = engine.Armed;
+                    Pump(() => false, 300);
+                    Equal(before + 4, server.Count, "Pal2 not posted at the death");
                     Append(log, P + ": Alt4 has received +10% to [Resistances|Cold Resistance].\n");
                     engine.PollNow();
                     Check(s.IsSure("Alt4"), "a quest reward makes the name surely yours");
-                    Check(s.IsOther("Pal") && engine.Armed == null && !engine.HookInstalled, "Pal died in your area, so it's another player and isn't watched");
-                    Check(Pump(() => server.DeletedCount == 4, 5000), "Pal's post is deleted");
+                    Check(s.IsOther("Pal") && s.IsOther("Pal2"), "Pal and Pal2 died in your area, so they're other players");
+                    Check(engine.Armed == null && !engine.HookInstalled, "and Pal2's death isn't watched any more");
+                    Check(Pump(() => server.DeletedCount == 2 && pal.Status == "Removed from Discord: another player", 5000) && pal.Retracted && pal.MessageId == null, "Pal's posted death is deleted: " + pal.Status);
+                    lock (server.Deleted) Check(server.Deleted.Contains(palMessage), "its message is the one deleted");
+                    Pump(() => false, 300);
+                    Check(pal2.Retracted && pal2.Status == "Other player, not posted", "Pal2's death was never posted: " + pal2.Status);
+                    Check(server.Count == before + 4 && server.DeletedCount == 2, "so nothing is posted or deleted for it");
                     Append(log, P + ": Friend has received +1 [Charm] Slot.\n");
                     engine.PollNow();
                     Check(s.IsOther("Friend") && !s.IsMine("Friend"), "a quest reward doesn't override another player");
@@ -2276,106 +4585,169 @@ namespace DeathRecapPoster.Tests
                     // What you say from the deaths list. A death held back is posted when you say it's yours.
                     engine.MakeMine("Mystery", mystery);
                     Check(s.IsSure("Mystery") && !s.IsOther("Mystery"), "you can say a name is yours");
-                    Check(Pump(() => server.Count == before + 7, 5000), "its held-back death is posted then");
-                    Check(mystery.Owner == DeathOwner.Mine && server.Last.BodyText.Contains("Mystery"), "as yours");
+                    Check(Pump(() => server.Count == before + 5, 5000), "its held-back death is posted then");
+                    Check(mystery.Owner == DeathOwner.Mine && textPost("Mystery"), "as yours, as text");
                     Append(log, P + ": Alt4 has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 8, 5000), "Alt4 posted");
                     Check(engine.Armed != null && engine.Armed.Character == "Alt4", "Alt4 watched");
+                    Death alt4 = engine.Armed;
+                    Pump(() => false, 300);
+                    Equal(before + 5, server.Count, "Alt4 not posted at the death");
                     engine.MakeOther("Alt4");
                     Check(s.IsOther("Alt4") && !s.IsMine("Alt4"), "you can say a name isn't yours");
                     Check(engine.Armed == null && !engine.HookInstalled, "and its death isn't watched any more");
-                    Check(Pump(() => server.DeletedCount == 5, 5000), "and its post is deleted");
+                    Pump(() => false, 300);
+                    Check(alt4.Retracted && alt4.Status == "Other player, not posted", "nor posted: " + alt4.Status);
+                    Check(server.Count == before + 5 && server.DeletedCount == 2, "so nothing is posted or deleted for it");
 
                     // A watched new name that then joins your area was someone else: the watching stops.
                     Append(log, D + "Generating level 2 area \"G1_2\" with seed 10\n" + P + ": Newguy has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 9, 5000), "new name's death posted");
                     Check(engine.Armed != null && engine.Armed.Character == "Newguy", "new name watched");
+                    Death newguy = engine.Armed;
+                    Pump(() => false, 300);
+                    Equal(before + 5, server.Count, "new name's death not posted at the death");
                     Append(log, P + ": Newguy has joined the area.\n");
                     engine.PollNow();
                     Check(s.IsOther("Newguy") && engine.Armed == null && !engine.HookInstalled, "watching stops when the name turns out to be another player");
-                    Check(Pump(() => server.DeletedCount == 6, 5000), "and its post is deleted");
+                    Pump(() => false, 300);
+                    Check(newguy.Retracted && newguy.Status == "Other player, not posted", "and its death isn't posted: " + newguy.Status);
+                    Check(server.Count == before + 5 && server.DeletedCount == 2, "so nothing is posted or deleted for it");
 
-                    // A name known from before takes the watching over from one seen for the first time.
+                    // A name known from before takes the watching over from one seen for the first time;
+                    // the death it takes over from is posted as text then.
                     Append(log, D + "Generating level 6 area \"G1_6\" with seed 14\n" + P + ": Alt5 has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 10, 5000), "Alt5 posted");
+                    Check(engine.Armed != null && engine.Armed.Character == "Alt5", "Alt5 watched");
+                    Death alt5First = engine.Armed;
+                    Pump(() => false, 300);
+                    Equal(before + 5, server.Count, "Alt5 not posted at the death");
+                    // Another new name dying in the same area can't take the watching over (neither is
+                    // known from before), so its death is posted as text at once.
+                    Append(log, P + ": Newbie has been slain.\n");
+                    engine.PollNow();
+                    Check(s.IsMine("Newbie"), "Newbie added");
+                    Check(engine.Armed == alt5First, "Alt5's death is still the one watched");
+                    Check(Pump(() => server.Count == before + 6, 5000), "Newbie can't be watched, so it's posted as text at once");
+                    Check(textPost("Newbie"), "as text");
+                    Death newbie = engine.Deaths.Find(x => x.Character == "Newbie");
+                    Check(newbie != null && Pump(() => newbie.Status == "Posted", 2000), "status: " + (newbie != null ? newbie.Status : "not listed"));
                     Append(log, D + "Generating level 7 area \"G1_7\" with seed 15\n" + P + ": Newpal has been slain.\n" + P + ": Alt5 has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == before + 12, 5000), "both posted");
+                    Check(Pump(() => server.Count == before + 8, 5000), "both posted: Alt5's first death when leaving the area, Newpal's when Alt5's took over");
+                    var both = server.All;
+                    Check(both.Count >= before + 8 && both[before + 6].BodyText.Contains("Alt5") && both[before + 7].BodyText.Contains("Newpal")
+                        && both[before + 6].Part("files[0]") == null && both[before + 7].Part("files[0]") == null, "as text, in that order");
+                    Check(Pump(() => alt5First.Status == "Posted", 2000), "Alt5's first death's status: " + alt5First.Status);
+                    Death newpal = engine.Deaths.Find(x => x.Character == "Newpal");
+                    Check(newpal != null && Pump(() => newpal.Status == "Posted", 2000), "Newpal's status: " + (newpal != null ? newpal.Status : "not listed"));
                     Check(engine.Armed != null && engine.Armed.Character == "Alt5", "the name known from before is the one watched");
+                    Death alt5Second = engine.Armed;
+                    Pump(() => false, 300);
+                    Equal(before + 8, server.Count, "Alt5's second death isn't posted at the death");
                     int beforePause = server.Count;
 
-                    // Paused: listed, not posted, not armed.
+                    // Paused: the watched death isn't posted; a death meanwhile is listed, not posted, not armed.
                     engine.Paused = true;
+                    Check(engine.Armed == null && !engine.HookInstalled, "pausing stops the watching");
+                    Equal("Not posted (paused)", alt5Second.Status, "and the watched death says why it isn't posted");
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
+                    Death pausedDeath = engine.Deaths[engine.Deaths.Count - 1];
                     Pump(() => false, 300);
                     Pump(() => false, 300);
                     Equal(beforePause, server.Count, "paused: nothing posted");
                     Check(engine.Armed == null, "paused: not armed");
+                    Equal("Not posted (paused)", pausedDeath.Status, "paused: the death says why");
                     engine.Paused = false;
+                    Pump(() => false, 300);
+                    Equal(beforePause, server.Count, "and nothing is posted once unpaused");
 
-                    // A new game start resets the session count.
+                    // A new game start resets the session count; a game restart ends the death watched.
                     Append(log, "2026/12/02 18:00:00 ***** LOG FILE OPENING *****\n" + P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == beforePause + 1, 5000), "posted after restart");
-                    Equal(1, engine.Deaths[engine.Deaths.Count - 1].Number, "count restarts with the game");
-                    Check(engine.Armed != null, "armed after that death");
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Equal(1, d.Number, "count restarts with the game");
+                    Check(engine.Armed == d, "armed after that death");
+                    Pump(() => false, 300);
+                    Equal(beforePause, server.Count, "not posted at the death");
                     Append(log, "2026/12/02 18:05:00 ***** LOG FILE OPENING *****\n");
                     engine.PollNow();
                     Check(engine.Armed == null && !engine.HookInstalled, "a game restart disarms");
+                    Check(Pump(() => server.Count == beforePause + 1, 5000), "and the death is posted then");
+                    Check(textPost("Hero"), "as text");
+                    Check(Pump(() => d.Status == "Posted", 2000), "status: " + d.Status);
 
                     // Saying a name is yours brings back all its deaths that were taken back.
-                    Check(Pump(() => server.DeletedCount == 9, 5000), "Newpal's post and both of Alt5's were deleted when your character died in their area");
+                    Check(Pump(() => server.DeletedCount == 4, 5000), "Newpal's post and Alt5's posted death were deleted when your character died in their area");
                     int beforeClaim = server.Count;
                     engine.MakeMine("Alt5", null);
-                    Check(Pump(() => server.Count == beforeClaim + 2, 5000), "both of Alt5's deaths are posted again");
-                    Check(engine.Deaths.FindAll(x => x.Character == "Alt5").TrueForAll(x => x.Owner == DeathOwner.Mine && !x.Retracted), "and listed as yours");
+                    Check(Pump(() => server.Count == beforeClaim + 2, 5000), "both of Alt5's deaths are posted: the one deleted again, and the one never posted");
+                    Check(server.All.GetRange(beforeClaim, 2).TrueForAll(x => x.BodyText.Contains("Alt5") && x.Part("files[0]") == null), "as text, right away");
+                    List<Death> alt5Deaths = engine.Deaths.FindAll(x => x.Character == "Alt5");
+                    Check(alt5Deaths.Count == 2 && alt5Deaths.TrueForAll(x => x.Owner == DeathOwner.Mine && !x.Retracted), "and listed as yours");
+                    Check(Pump(() => alt5Deaths.TrueForAll(x => x.Status == "Posted" && x.MessageId != null), 2000), "both say posted");
 
-                    // A Death Summary posted as its own message is taken back too, and a failed removal can be retried.
+                    // Saying a name isn't yours deletes its deaths that are on Discord.
+                    var alt5Messages = alt5Deaths.ConvertAll(x => x.MessageId);
+                    int dd = server.DeletedCount;
+                    engine.MakeOther("Alt5");
+                    Check(Pump(() => server.DeletedCount == dd + 2 && alt5Deaths.TrueForAll(x => x.Retracted && x.Status == "Removed from Discord: another player"), 5000), "saying a name isn't yours deletes its posted deaths");
+                    Check(alt5Deaths.TrueForAll(x => x.Owner == DeathOwner.OtherPlayer && x.MessageId == null), "listed as another player's");
+                    lock (server.Deleted) Check(alt5Messages.TrueForAll(m => server.Deleted.Contains(m)), "their messages are the ones deleted");
+                    Pump(() => false, 300);
+                    Equal(beforeClaim + 2, server.Count, "and nothing is posted for them");
+
+                    // A death posted with its Death Summary is taken back too, and a failed removal can be retried.
                     int b4 = server.Count, d4 = server.DeletedCount;
                     Append(log, D + "Generating level 8 area \"G1_8\" with seed 16\n" + P + ": Snapguy has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => server.Count == b4 + 1, 5000), "Snapguy posted");
                     Check(engine.Armed != null && engine.Armed.Character == "Snapguy", "Snapguy watched");
-                    server.FailNext = 404;
+                    Pump(() => false, 300);
+                    Equal(b4, server.Count, "Snapguy not posted at the death");
                     engine.OnClick(bx, by, false);
-                    Check(Pump(() => server.Count == b4 + 3, 5000), "the edit failed, so the recap is its own message");
+                    Check(Pump(() => server.Count == b4 + 1, 5000), "the Death Summary is posted");
+                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") != null && server.Last.BodyText.Contains("Snapguy"), "as one message, with the death");
                     Death snap = engine.Deaths.Find(x => x.Character == "Snapguy");
-                    Check(Pump(() => snap.RecapMessageId != null, 3000), "the recap message is remembered");
+                    Check(Pump(() => snap.RecapMessageId != null && snap.Status == "Posted with the Death Summary", 3000) && snap.MessageId == null, "the message is remembered: " + snap.Status);
+                    string snapMessage = snap.RecapMessageId;
                     server.FailNext = 500;
                     Append(log, P + ": Snapguy has joined the area.\n");
                     engine.PollNow();
                     Check(Pump(() => snap.Failed && snap.Status.Contains("couldn't be removed"), 5000), "a failed removal is shown: " + snap.Status);
-                    Equal(d4 + 1, server.DeletedCount, "the recap message was removed");
+                    Equal(d4, server.DeletedCount, "nothing was removed");
                     engine.RetryDelete(snap);
-                    Check(Pump(() => server.DeletedCount == d4 + 2 && !snap.Failed && snap.Status == "Removed from Discord: another player", 5000), "removing it again works: " + snap.Status);
+                    Check(Pump(() => server.DeletedCount == d4 + 1 && !snap.Failed && snap.Status == "Removed from Discord: another player", 5000), "removing it again works: " + snap.Status);
+                    Check(server.Deleted.Contains(snapMessage), "the message with the Death Summary is the one removed");
 
                     // Webhook failure is reported.
-                    server.FailNext = 500;
                     string note = null;
                     engine.Notify += (m, err) => note = m;
-                    engine.Disarm("test");
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(Pump(() => note != null, 5000), "failure notified");
                     Death failedDeath = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == failedDeath, "watched");
+                    server.FailNext = 500;
+                    Append(log, D + "Generating level 9 area \"G1_9\" with seed 17\n");
+                    engine.PollNow();
+                    Check(Pump(() => note != null, 5000), "failure notified");
                     Check(failedDeath.Failed && failedDeath.Status.StartsWith("Failed: HTTP 500"), "failure shown on the death");
-                    engine.Disarm("test");
                     engine.Retry(failedDeath);
                     Check(Pump(() => failedDeath.Status == "Posted", 5000), "retry posts it");
 
-                    // Following another log file stops the watching.
+                    // Following another log file stops the watching, and the death watched is posted as text.
                     Append(log, P + ": Hero has been slain.\n");
                     engine.PollNow();
-                    Check(engine.Armed != null, "armed before switching logs");
+                    d = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(engine.Armed == d, "armed before switching logs");
+                    int beforeSwitch = server.Count;
                     string otherLog = Path.Combine(root, "engine-other.txt");
                     File.WriteAllText(otherLog, "");
                     s.LogPath = otherLog;
                     engine.ApplySettings(s);
                     Check(engine.Armed == null && !engine.HookInstalled, "switching to another log disarms");
+                    Check(Pump(() => server.Count == beforeSwitch + 1, 5000), "and the death is posted then");
+                    Check(textPost("Hero") && Pump(() => d.Status == "Posted", 2000), "as text: " + d.Status);
 
                 }
                 finally
@@ -2410,6 +4782,7 @@ namespace DeathRecapPoster.Tests
                 try
                 {
                     engine.DetectLog = () => null;
+                    engine.GameExe = h => null;  // never the real game's log
                     engine.Start();
                     Check(Pump(() => !engine.Priming && engine.LogPath != null, 3000), "primed");
                     Equal(2, engine.SessionDeaths, "session count from the last game start");
@@ -2426,14 +4799,28 @@ namespace DeathRecapPoster.Tests
                     Death d = engine.Deaths[engine.Deaths.Count - 1];
                     Equal("Crypt", d.AreaName, "area known from priming");
                     Equal(3, d.Number, "count continues");
-                    Check(d.Failed && d.Status.Contains("no Discord webhook"), "no webhook shown");
+                    // Nothing is posted at the death: it's watched for its Death Summary, and says the webhook is missing.
+                    Check(!d.Failed && d.TextHeld && d.Status == Engine.NoWebhookStatus, "nothing posted at the death, and it says the webhook is missing: " + d.Status);
+                    Check(engine.Armed == d && engine.HookInstalled, "its death screen is watched");
+                    Equal("No Discord webhook set", engine.Headline, "the headline still says what's missing while it's watched");
+                    // It ends without a Death Summary (left the death screen): posted as text then, so the missing webhook shows.
+                    Append(log, D + "Generating level 70 area \"MapCrypt\" with seed 6\n");
+                    engine.PollNow();
+                    Check(d.Failed && d.Status.Contains("no Discord webhook"), "no webhook shown once the death ends: " + d.Status);
+                    Check(!d.TextHeld && engine.Armed == null && !engine.HookInstalled, "and the watching stopped");
                     Append(log, "2026/12/02 16:41:00 1 2 [INFO Client 16124] : Hero has been slain.\n");
                     engine.PollNow();
+                    Death d2 = engine.Deaths[engine.Deaths.Count - 1];
+                    Check(d2 != d && d2.Number == 4 && !d2.Failed && d2.TextHeld && d2.Status == Engine.NoWebhookStatus && engine.Armed == d2, "the next death waits too: " + d2.Status);
                     int listed = engine.Deaths.Count;
                     s.LogPath = log.Replace('\\', '/');
                     engine.ApplySettings(s);
+                    // Reading the game log again ends the watching: the death is posted as text then.
+                    Check(d2.Failed && d2.Status.Contains("no Discord webhook") && !d2.TextHeld, "reading the log again ends its watching, so it's posted as text: " + d2.Status);
+                    Check(engine.Armed == null && !engine.HookInstalled, "and nothing is watched");
                     Check(Pump(() => !engine.Priming && engine.LogPath != null, 3000), "primed again");
                     Equal(listed, engine.Deaths.Count, "reading the same log again doesn't list its deaths twice");
+                    Check(engine.Deaths.TrueForAll(x => !x.Earlier || (!x.Failed && !x.TextHeld && x.Status == "Before the app started")), "earlier deaths are never posted");
                 }
                 finally
                 {
@@ -2444,12 +4831,49 @@ namespace DeathRecapPoster.Tests
                 s2.LogPath = Path.Combine(root, "does-not-exist.txt");
                 var e2 = new Engine(s2, ui);
                 e2.DetectLog = () => null;
+                e2.GameExe = h => null;
                 e2.Start();
                 Equal("Game log not found", e2.Headline, "missing log reported");
                 e2.DetectLog = () => log;
                 e2.PollNow();
                 Check(Pump(() => e2.LogPath != null, 1000) == false, "detection waits 10 s between tries");
                 e2.Dispose();
+
+                // H. A death written while a big log is read at the start is listed once: in the
+                // part read then, or as it happens after. At the first start, then at the next one
+                // (which reads on from where the first stopped).
+                string big = Path.Combine(root, "prime-big.txt");
+                var f = new StringBuilder();
+                f.Append("2026/12/02 16:00:00 ***** LOG FILE OPENING *****\n");
+                f.Append(D + "Generating level 70 area \"MapCrypt\" with seed 7\n");
+                f.Append(P + ": Hero (Mercenary) is now level 70\n");
+                string junk = D + "[STREAMLINE] frame pacing sample, nothing about any character\n";
+                while (f.Length < 2 * Engine.PrimeBytes) f.Append(junk);
+                File.WriteAllText(big, f.ToString());
+                var sh = new Settings();
+                sh.Characters.Add("Hero");
+                sh.LogPath = big;
+                for (int round = 0; round < 2; round++)
+                {
+                    var eh = new Engine(sh, ui);
+                    eh.DetectLog = () => null;
+                    eh.GameExe = h => null;
+                    string when = "2026/12/02 17:0" + round + ":00";
+                    DateTime at = DateTime.ParseExact(when, "yyyy/MM/dd HH:mm:ss", CultureInfo.InvariantCulture);
+                    try
+                    {
+                        eh.Start();
+                        Append(big, when + " 1 2 [INFO Client 16124] : Hero has been slain.\n");
+                        Check(Pump(() => !eh.Priming && eh.LogPath != null, 10000), "H" + round + ": primed");
+                        eh.PollNow();
+                        Equal(1, eh.Deaths.FindAll(x => x.When == at).Count, "H" + round + ": a death written while the log was read is listed once");
+                        if (round == 1) Check(sh.HistoryReadTo > 2 * Engine.PrimeBytes, "H1: how far the log was read is known at the next start: " + sh.HistoryReadTo);
+                    }
+                    finally
+                    {
+                        eh.Dispose();
+                    }
+                }
             }
         }
 
@@ -2513,7 +4937,10 @@ namespace DeathRecapPoster.Tests
 
             Installer.Install(exe, false);
             File.WriteAllText(AppPaths.ConfigFile + ".broken", "{\"webhook_url\": \"x\"");
+            File.WriteAllText(AppPaths.ConfigFile + ".bak", "{\"webhook_url\": \"x\"}");
+            File.WriteAllText(Path.Combine(AppPaths.ConfigDir, "~RF1a2b3c.TMP"), "{\"webhook_url\": \"x\"}");
             Installer.Uninstall(true);
+            Check(!File.Exists(AppPaths.ConfigFile + ".bak") && !File.Exists(Path.Combine(AppPaths.ConfigDir, "~RF1a2b3c.TMP")), "the backups of config.json are deleted too");
             Check(!File.Exists(AppPaths.ConfigFile) && !File.Exists(AppPaths.LogFile), "settings deleted when asked");
             Check(!File.Exists(AppPaths.ConfigFile + ".broken"), "the kept copy of a broken config is deleted too");
             Check(!Directory.Exists(AppPaths.ConfigDir), "settings folder removed");
@@ -2628,18 +5055,42 @@ namespace DeathRecapPoster.Tests
                 setup.Show();
                 Pump(() => false, 1500);
                 Snap(setup, "setup");
-                Check(FindText(setup, "Yours, posted (1): Hero") && FindText(setup, "never posted (1): Mate"), "setup shows the characters found in the log");
-                Check(FindText(setup, "click the game's Death Summary button") && FindText(setup, "from Path of Exile 2 1.0"), "setup says how the Death Summary is caught, and from when");
-                Check(FindText(setup, "After setup, you can link your Discord account from the tray icon's menu") && !FindText(setup, "right-click the tray icon"), "setup doesn't point to a tray icon that isn't there yet");
+                Check(!FindText(setup, "Yours, posted") && !FindText(setup, "never posted") && !FindText(setup, "Characters"), "setup lists no characters");
+                Check(!FindText(setup, "posts your Path of Exile 2 deaths") && !FindText(setup, "installs for your Windows user"), "setup has no text at the top");
+                Check(FindText(setup, "Link your Discord account...") && !FindText(setup, "Name in Discord") && !FindText(setup, "tray icon"), "setup links a Discord account right there, with no name box");
+                Check(FindText(setup, "Without it, they show the webhook's own name and picture."), "and says what's posted without one");
+                Check(!FindText(setup, "Post a message as soon as you die") && !FindText(setup, "Add a screenshot"), "posting isn't an option");
+                Check(FindText(setup, "Start with Windows") && !FindText(setup, "runs in the tray"), "Start with Windows, without the tray details");
+                Check(FindText(setup, "Found automatically; change it only if it's wrong."), "the game log found: the usual hint");
                 Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
                 Check(setup.Height <= area.Height && setup.Width <= area.Width, "the setup window fits the screen");
                 setup.Close();
+            }
+            // No game log on this PC: setup says so under the game log box.
+            Func<string> detect = SettingsPanel.DetectLog;
+            SettingsPanel.DetectLog = () => null;
+            try
+            {
+                using (var setup = new SetupForm(new Settings(), true))
+                {
+                    setup.StartPosition = FormStartPosition.Manual;
+                    setup.Location = new Point(-20000, -20000);
+                    setup.Show();
+                    Check(Pump(() => FindText(setup, "The game log wasn't found yet. Start Path of Exile 2 once, or choose its logs\\Client.txt with Browse."), 3000),
+                        "no game log: setup says so, under the game log box");
+                    setup.Close();
+                }
+            }
+            finally
+            {
+                SettingsPanel.DetectLog = detect;
             }
             s.Characters.Add("Hero");
             s.WebhookUrl = "https://discord.com/api/webhooks/1/abcdefghijklmnop";
             using (var app = new TrayApp(s, false, false))
             {
                 app.Engine.DetectLog = () => null;
+                app.Engine.GameExe = h => null;
                 Pump(() => !app.Engine.Priming, 3000);
                 app.ShowWindow();
                 Form main = null;
@@ -2658,11 +5109,11 @@ namespace DeathRecapPoster.Tests
                     Pump(() => false, 800);
                     Snap(main, "main-settings");
                     Check(Pump(() => FindText(main, "Yours, posted (1): Hero") && !FindText(main, "Reading the game log"), 3000), "the Settings tab shows the characters found in the log");
-                    Check(FindText(main, "right-click the tray icon and choose Link your Discord account"), "the Settings tab points to the tray icon's menu for linking");
+                    Check(FindText(main, "Link your Discord account...") && !FindText(main, "Name in Discord") && !FindText(main, "Post a message as soon as you die"), "the Settings tab links a Discord account, with no name box or posting options");
                     tabs.ShowTab(2);
                     Pump(() => false, 500);
                     Snap(main, "main-recap");
-                    Check(FindText(main, "Screenshots are on."), "the Death Summary tab says screenshots are on, with nothing to set up");
+                    Check(FindText(main, "Ready for your next death."), "the Death Summary tab says it's ready, with nothing to set up");
                     main.Close();
                     Check(!main.IsDisposed && !main.Visible, "closing the window hides it to the tray");
                 }
@@ -2719,9 +5170,9 @@ namespace DeathRecapPoster.Tests
                 File.WriteAllText(replay, "");
                 var rs = new Settings();
                 rs.LogPath = replay;
-                rs.CaptureOnRecapClick = false;
                 var engine = new Engine(rs, ui);
                 engine.DetectLog = () => null;
+                engine.GameExe = h => null;
                 int posted = 0, total = 0;
                 var heldBack = new List<string>();
                 var gone = new List<Death>();

@@ -306,9 +306,17 @@ namespace DeathRecapPoster
             Registry.CurrentUser.DeleteSubKeyTree(AppPaths.UninstallKey, false);
             if (deleteSettings)
             {
-                foreach (string name in new[] { "config.json", "config.json.tmp", "config.json.broken", "poster.log", "poster.log.1" })
+                foreach (string name in new[] { "config.json", "config.json.tmp", "config.json.bak", "config.json.broken", "poster.log", "poster.log.1" })
                 {
                     TryDelete(Path.Combine(AppPaths.ConfigDir, name));
+                }
+                try
+                {
+                    // Windows' copies of an old config.json from a save stopped midway (before 0.3.1).
+                    foreach (string rf in Directory.GetFiles(AppPaths.ConfigDir, "~RF*.TMP")) TryDelete(rf);
+                }
+                catch (Exception)
+                {
                 }
                 TryRemoveEmptyDir(AppPaths.ConfigDir);
             }

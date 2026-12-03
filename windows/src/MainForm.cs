@@ -88,6 +88,8 @@ namespace DeathRecapPoster
                 settingsDirty = true;
                 UpdateSaveButtons();
             };
+            settingsPanel.LinkClicked += delegate { app.DiscordClicked(); };
+            settingsPanel.ShowLinking(app.LinkingDiscord, null);
             var buttons = new FlowLayoutPanel();
             buttons.Dock = DockStyle.Bottom;
             buttons.AutoSize = true;
@@ -195,7 +197,7 @@ namespace DeathRecapPoster
             }
             headline.Text = engine.Headline;
             string log = engine.LogPath ?? engine.Settings.LogPath;
-            string detail = "Deaths posted this session: " + engine.SessionDeaths;
+            string detail = "Deaths this session: " + engine.SessionDeaths;
             if (!string.IsNullOrEmpty(log)) detail += "    Game log: " + log;
             if (engine.LastError != null) detail = "Last problem: " + engine.LastError + "\n" + detail;
             subline.Text = detail;
@@ -258,7 +260,7 @@ namespace DeathRecapPoster
             Settings s = engine.Settings;
             if (d.Failed && !d.Earlier && d.Owner == DeathOwner.Mine && d.MessageId == null && !d.PostPending && !d.RecapPending)
             {
-                menu.Items.Add("Post it again", null, delegate { engine.Retry(d); });
+                menu.Items.Add(d.Shots > 0 ? "Post it again (as text)" : "Post it again", null, delegate { engine.Retry(d); });
             }
             if (d.Retracted && d.Failed && (d.MessageId != null || d.RecapMessageId != null))
             {
@@ -300,6 +302,14 @@ namespace DeathRecapPoster
             settingsPanel.ShowCharacters(engine.Settings);
             settingsPanel.ShowDiscord(engine.Settings);
             if (!settingsDirty) LoadSettings(false);
+            // Unsaved edits are kept; the game log box still follows a log the app found.
+            else settingsPanel.FollowLog(engine.Settings.LogPath);
+        }
+
+        /// <summary>A Discord sign-in started or stopped (from the Settings tab or the tray menu). problem: why it failed, or null.</summary>
+        public void DiscordLinkUpdated(bool linking, string problem)
+        {
+            settingsPanel.ShowLinking(linking, problem);
         }
 
         void UpdateSaveButtons()
@@ -336,6 +346,8 @@ namespace DeathRecapPoster
                 MessageBox.Show(this, error, AppInfo.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            // Saved, the linked account too: a link that couldn't be saved before is over.
+            settingsPanel.ShowLinking(app.LinkingDiscord, null);
             settingsDirty = false;
             UpdateSaveButtons();
             saveStatus.Text = "Saved.";
@@ -388,7 +400,7 @@ namespace DeathRecapPoster
 
             var intro = Ui.Hint(
                 "After you die, open the Death Summary in the game (the button left of Resurrect at Checkpoint). A moment later one screenshot is taken, " +
-                "and the Death Summary panel is added to that death's Discord message. There's nothing to set up.\n\n" +
+                "and the death is posted to Discord with it. If you resurrect without opening it, the death is posted as text. There's nothing to set up.\n\n" +
                 "After each of your clicks in the game while you're dead, the app looks for two texts the game always shows the same way. " +
                 "The title DEATH SUMMARY: the panel is open, so it's posted. The red YOU HAVE DIED: you're still on the death screen, so it waits for your next click. " +
                 "Neither: you resurrected, so it stops watching (not after a click on the game's Death Screen Visibility box, which hides the death screen). " +
@@ -447,10 +459,36 @@ namespace DeathRecapPoster
             loading = true;
             delay.Value = Math.Max(delay.Minimum, Math.Min(delay.Maximum, s.CaptureDelayMs));
             loading = false;
-            if (!s.CaptureOnRecapClick) state.Text = "Screenshots are turned off in Settings.";
-            else if (engine.Armed != null) state.Text = "Screenshots are on. Watching your death screen now.";
-            else state.Text = "Screenshots are on.";
-            state.ForeColor = s.CaptureOnRecapClick ? Ui.Good : Ui.Grey;
+            Color color = Ui.Good;
+            if (engine.Paused)
+            {
+                state.Text = "Posting is paused.";
+                color = Ui.Grey;
+            }
+            else if (!engine.HasWebhook)
+            {
+                state.Text = "Nothing is posted until a Discord webhook is set in the Settings tab.";
+                color = Ui.Bad;
+            }
+            else if (engine.Armed != null) state.Text = "Watching your death screen now.";
+            else if (engine.Priming)
+            {
+                state.Text = "Reading the game log...";
+                color = Ui.Grey;
+            }
+            else if (engine.LogPath == null)
+            {
+                state.Text = "Not ready: see the problem at the top of the window.";
+                color = Ui.Bad;
+            }
+            else state.Text = "Ready for your next death.";
+            // A post that failed, or screenshots that came out blank: the next death is still watched.
+            if (color == Ui.Good && engine.LastError != null)
+            {
+                state.Text += " The last problem is shown at the top of the window.";
+                color = Ui.Warn;
+            }
+            state.ForeColor = color;
         }
 
         void DelayChanged()
