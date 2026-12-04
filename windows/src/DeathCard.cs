@@ -372,18 +372,30 @@ namespace DeathRecapPoster
 
         static string Serif()
         {
-            if (serif != null) return serif;
+            return serif ?? (serif = FirstInstalled(Serifs));
+        }
+
+        static string plaqueSerif;
+
+        /// <summary>The plaque's font: Cambria, whose bold figures read most clearly; else the card's serif.</summary>
+        static string PlaqueSerif()
+        {
+            return plaqueSerif ?? (plaqueSerif = FirstInstalled(new[] { "Cambria", Serif() }));
+        }
+
+        static string FirstInstalled(string[] names)
+        {
             using (var fonts = new InstalledFontCollection())
             {
-                foreach (string name in Serifs)
+                foreach (string name in names)
                 {
                     foreach (FontFamily f in fonts.Families)
                     {
-                        if (string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase)) return serif = name;
+                        if (string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase)) return name;
                     }
                 }
             }
-            return serif = FontFamily.GenericSerif.Name;
+            return FontFamily.GenericSerif.Name;
         }
 
         static void DrawCard(Graphics g, Death d)
@@ -421,8 +433,8 @@ namespace DeathRecapPoster
             // The level and the zone are the key parts: heavier and brighter than the words around them.
             string level = d.CharLevel.ToString(CultureInfo.InvariantCulture);
             string lead = d.Suicide ? "fell to their own hand in " : "fell in ", zone = GameState.Where(d);
-            if (known) Plaque(g, family, "Level ", level, (" " + (d.CharClass ?? "")).TrimEnd(), cx, 132 + dy, room);
-            else Plaque(g, family, lead, zone, "", cx, 132 + dy, room);
+            if (known) Plaque(g, PlaqueSerif(), "Level ", level, "", cx, 132 + dy, room);  // the emblem on the stone says the class
+            else Plaque(g, PlaqueSerif(), lead, zone, "", cx, 132 + dy, room);
             if (known)
             {
                 float size = 32;
@@ -430,8 +442,8 @@ namespace DeathRecapPoster
                 while (true)
                 {
                     plain = new Font(family, size, FontStyle.Italic, GraphicsUnit.Pixel);
-                    strong = new Font(family, size, FontStyle.Italic | FontStyle.Bold, GraphicsUnit.Pixel);
-                    if (size <= 14 || Width(g, lead, plain) + Width(g, zone, strong) <= room) break;
+                    strong = new Font(family, size + 4, FontStyle.Italic | FontStyle.Bold, GraphicsUnit.Pixel);  // the zone: a size up
+                    if (size <= 14 || Width(g, lead, plain) + Width(g, zone, strong) + 2 <= room) break;
                     plain.Dispose();
                     strong.Dispose();
                     size -= 2;
@@ -443,7 +455,14 @@ namespace DeathRecapPoster
                 {
                     float x = cx - (Width(g, lead, plain) + Width(g, zone, strong)) / 2, baseline = 222 + dy;
                     g.DrawString(lead, plain, dim, x, baseline - Ascent(plain), Typo);
-                    g.DrawString(zone, strong, bright, x + Width(g, lead, plain), baseline - Ascent(strong), Typo);
+                    // heavier than the font's bold: its outline traced in the same colour
+                    using (var heavy = new GraphicsPath())
+                    using (var stroke = new Pen(Highlight, 1.3f) { LineJoin = LineJoin.Round })
+                    {
+                        heavy.AddString(zone, strong.FontFamily, (int)strong.Style, strong.Size, new PointF(x + Width(g, lead, plain) + 1, baseline - Ascent(strong)), Typo);
+                        g.FillPath(bright, heavy);
+                        g.DrawPath(stroke, heavy);
+                    }
                 }
             }
         }
@@ -1020,7 +1039,11 @@ namespace DeathRecapPoster
         /// </summary>
         static void Plaque(Graphics g, string family, string before, string mark, string after, float cx, float top, float room)
         {
-            float px = 29;
+            // even capitals, all one height (no taller first letter), sized like the small capitals were
+            before = before.ToUpperInvariant();
+            mark = mark.ToUpperInvariant();
+            after = after.ToUpperInvariant();
+            float px = 24;
             Func<float, float> width = size => SmallCapsWidth(g, family, before, size, FontStyle.Regular) + SmallCapsWidth(g, family, mark, size, FontStyle.Bold) + SmallCapsWidth(g, family, after, size, FontStyle.Regular);
             while (px > 14 && width(px) > room - 60) px -= 2;
             float text = width(px), w = text + 60, h = 48;
@@ -1037,11 +1060,27 @@ namespace DeathRecapPoster
             using (var hi = new SolidBrush(Highlight))
             {
                 float x = cx - text / 2;
-                DrawSmallCaps(g, family, before, px, b, x, top + 34, false);
+                Outlined(g, family, before, px, FontStyle.Regular, b, x, top + 32);
                 x += SmallCapsWidth(g, family, before, px, FontStyle.Regular);
-                DrawSmallCaps(g, family, mark, px, hi, x, top + 34, false, FontStyle.Bold);
+                Outlined(g, family, mark, px, FontStyle.Bold, hi, x, top + 32);
                 x += SmallCapsWidth(g, family, mark, px, FontStyle.Bold);
-                DrawSmallCaps(g, family, after, px, b, x, top + 34, false);
+                Outlined(g, family, after, px, FontStyle.Regular, b, x, top + 32);
+            }
+        }
+
+        /// <summary>
+        /// Text drawn as its outline, from x with its baseline at baseline. Unlike DrawString it isn't
+        /// snapped to the pixel grid, so bold and regular letters side by side keep one baseline.
+        /// </summary>
+        static void Outlined(Graphics g, string family, string text, float px, FontStyle style, Brush b, float x, float baseline)
+        {
+            if (text.Length == 0) return;
+            using (var ff = new FontFamily(family))
+            using (var path = new GraphicsPath())
+            {
+                float ascent = px * ff.GetCellAscent(style) / ff.GetEmHeight(style);
+                path.AddString(text, ff, (int)style, px, new PointF(x, baseline - ascent), Typo);
+                g.FillPath(b, path);
             }
         }
 
