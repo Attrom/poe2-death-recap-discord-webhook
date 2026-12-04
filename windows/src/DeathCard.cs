@@ -69,6 +69,17 @@ namespace DeathRecapPoster
         /// <summary>Draws the class's badge in the box (x, y, size), at any size.</summary>
         public static void Draw(Graphics g, string logged, float x, float y, float size)
         {
+            Draw(g, logged, x, y, size, true);
+        }
+
+        /// <summary>Draws the class's symbol alone, without its round badge, in the box (x, y, size).</summary>
+        public static void DrawSymbol(Graphics g, string logged, float x, float y, float size)
+        {
+            Draw(g, logged, x, y, size, false);
+        }
+
+        static void Draw(Graphics g, string logged, float x, float y, float size, bool badge)
+        {
             GraphicsState saved = g.Save();
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -76,7 +87,7 @@ namespace DeathRecapPoster
             g.ScaleTransform(size / 64f, size / 64f);
             string cls = ClassOf(logged);
             Color ring = ColorOf(logged);
-            Badge(g, ring, cls == "Druid" ? 0.25f : 0.22f);
+            if (badge) Badge(g, ring, cls == "Druid" ? 0.25f : 0.22f);
             switch (cls)
             {
                 case "Warrior": Warrior(g); break;
@@ -380,14 +391,15 @@ namespace DeathRecapPoster
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            Stone(g);
+            Backdrop(g);
             Glow(g, new RectangleF(210, 30, 580, 240), Color.FromArgb(120, 160, 18, 18));
             Vignette(g);
             Rail(g, 28);
-            Rail(g, 272);
             string family = Serif();
             Headstone(g, d, family);
+            Ground(g);
             Mist(g);
+            Rail(g, 272);  // in front of the ground, like a frame
 
             const float cx = Cx, room = 470;
             // Without a level there is one line fewer: the rest sits lower, centred between the rails.
@@ -438,24 +450,10 @@ namespace DeathRecapPoster
 
         // --- the parts ----------------------------------------------------------------
 
-        static void Stone(Graphics g)
+        /// <summary>The dark backdrop.</summary>
+        static void Backdrop(Graphics g)
         {
             using (var bg = new SolidBrush(Color.FromArgb(18, 14, 12))) g.FillRectangle(bg, 0, 0, W, H);
-            using (var joint = new Pen(Color.FromArgb(40, 32, 27), 2))
-            {
-                float[][] rows =
-                {
-                    new float[] { 0, 60, 120, 68, 260, 56, 420, 72, 600, 60, 760, 70, 880, 62 },
-                    new float[] { 0, 150, 160, 144, 300, 158, 480, 146, 640, 160, 880, 148 },
-                    new float[] { 0, 236, 140, 244, 320, 232, 500, 248, 680, 234, 880, 242 },
-                };
-                foreach (float[] r in rows)
-                {
-                    for (int i = 0; i + 3 < r.Length; i += 2) g.DrawLine(joint, r[i], r[i + 1], r[i + 2], r[i + 3]);
-                }
-                float[] cuts = { 190, 0, 184, 60, 400, 72, 408, 146, 620, 60, 612, 160, 120, 150, 128, 240, 340, 158, 332, 232, 760, 148, 768, 242, 520, 248, 514, 300, 240, 244, 246, 300 };
-                for (int i = 0; i + 3 < cuts.Length; i += 4) g.DrawLine(joint, cuts[i], cuts[i + 1], cuts[i + 2], cuts[i + 3]);
-            }
         }
 
         static void Glow(Graphics g, RectangleF r, Color center)
@@ -498,27 +496,46 @@ namespace DeathRecapPoster
             {
                 for (float x = 40; x < W - 20; x += 60)
                 {
-                    if (Math.Abs(x - Cx) < 40) continue;
+                    if (Math.Abs(x - Cx) < 24) continue;
                     g.FillPolygon(stud, new[] { new PointF(x, y - 7), new PointF(x + 6, y), new PointF(x, y + 7), new PointF(x - 6, y) });
                     g.FillEllipse(studLight, x - 1.5f, y - 3.5f, 3, 3);
                 }
             }
-            SmallSkull(g, Cx, y, 13);
+            SmallSkull(g, Cx, y, 10);
         }
 
+        /// <summary>
+        /// A small skull cast in bronze: shaded metal, dark sockets with a faint red ember in each,
+        /// at (cx, cy) with radius r.
+        /// </summary>
         static void SmallSkull(Graphics g, float cx, float cy, float r)
         {
-            using (var bone = new SolidBrush(Bone))
-            using (var dark = new SolidBrush(Color.FromArgb(30, 22, 18)))
-            using (var rim = new Pen(BronzeDark, 2))
+            using (var skull = new GraphicsPath(FillMode.Winding))
             {
-                g.FillEllipse(bone, cx - r, cy - r * 1.05f, 2 * r, 1.9f * r);
-                g.FillRectangle(bone, cx - r * 0.6f, cy + r * 0.3f, r * 1.2f, r * 0.75f);
-                g.DrawEllipse(rim, cx - r, cy - r * 1.05f, 2 * r, 1.9f * r);
-                g.FillEllipse(dark, cx - r * 0.62f, cy - r * 0.35f, r * 0.5f, r * 0.55f);
-                g.FillEllipse(dark, cx + r * 0.12f, cy - r * 0.35f, r * 0.5f, r * 0.55f);
-                g.FillPolygon(dark, new[] { new PointF(cx, cy + r * 0.2f), new PointF(cx - r * 0.15f, cy + r * 0.5f), new PointF(cx + r * 0.15f, cy + r * 0.5f) });
-                for (int i = -1; i <= 1; i++) g.FillRectangle(dark, cx + i * r * 0.32f - r * 0.06f, cy + r * 0.72f, r * 0.12f, r * 0.33f);
+                skull.AddEllipse(cx - r, cy - r * 1.1f, 2 * r, 1.8f * r);
+                skull.AddRectangle(new RectangleF(cx - r * 0.55f, cy + r * 0.3f, r * 1.1f, r * 0.5f));
+                skull.AddEllipse(cx - r * 0.55f, cy + r * 0.55f, r * 1.1f, r * 0.45f);
+                using (var outline = new Pen(Color.FromArgb(34, 22, 12), 2.4f) { LineJoin = LineJoin.Round }) g.DrawPath(outline, skull);
+                using (var metal = new LinearGradientBrush(new RectangleF(cx - r, cy - r * 1.1f, 2 * r, 2.1f * r), Color.FromArgb(232, 196, 136), Color.FromArgb(96, 66, 34), 70f))
+                    g.FillPath(metal, skull);
+                using (var shine = new SolidBrush(Color.FromArgb(90, 255, 240, 210))) g.FillEllipse(shine, cx - r * 0.6f, cy - r * 0.95f, r * 0.7f, r * 0.4f);
+            }
+            using (var hole = new SolidBrush(Color.FromArgb(22, 14, 10)))
+            {
+                g.FillEllipse(hole, cx - r * 0.62f, cy - r * 0.35f, r * 0.5f, r * 0.55f);
+                g.FillEllipse(hole, cx + r * 0.12f, cy - r * 0.35f, r * 0.5f, r * 0.55f);
+                g.FillPolygon(hole, new[] { new PointF(cx, cy + r * 0.22f), new PointF(cx - r * 0.14f, cy + r * 0.5f), new PointF(cx + r * 0.14f, cy + r * 0.5f) });
+                for (int i = -1; i <= 1; i++) g.FillRectangle(hole, cx + i * r * 0.3f - r * 0.055f, cy + r * 0.66f, r * 0.11f, r * 0.26f);
+            }
+            using (var glow = new SolidBrush(Color.FromArgb(110, 214, 52, 40)))
+            using (var ember = new SolidBrush(Color.FromArgb(255, 112, 72)))
+            {
+                foreach (float ex in new[] { cx - r * 0.37f, cx + r * 0.37f })
+                {
+                    float ey = cy - r * 0.07f;
+                    g.FillEllipse(glow, ex - r * 0.2f, ey - r * 0.2f, r * 0.4f, r * 0.4f);
+                    g.FillEllipse(ember, ex - r * 0.09f, ey - r * 0.09f, r * 0.18f, r * 0.18f);
+                }
             }
         }
 
@@ -534,6 +551,30 @@ namespace DeathRecapPoster
                 stone.CloseFigure();
                 using (var fill = new LinearGradientBrush(new RectangleF(62, 52, 166, 194), Color.FromArgb(92, 87, 80), Color.FromArgb(48, 45, 42), 70f))
                     g.FillPath(fill, stone);
+                using (Bitmap grain = Grain(200, 220, 7))
+                {
+                    Textured(g, stone, grain, 45, 40);
+                    // worn edges: light catches the upper left, the lower right falls into shadow
+                    Region saved = g.Clip;
+                    g.SetClip(stone, CombineMode.Intersect);
+                    using (var lit = new Pen(Color.FromArgb(32, 220, 210, 196), 5f))
+                    {
+                        g.TranslateTransform(2.5f, 3f);
+                        g.DrawPath(lit, stone);
+                        g.TranslateTransform(-2.5f, -3f);
+                    }
+                    for (int i = 0; i < 3; i++)
+                    {
+                        using (var dark = new Pen(Color.FromArgb(60 - i * 18, 0, 0, 0), 6f + i * 6))
+                        {
+                            g.TranslateTransform(-3f, -2f);
+                            g.DrawPath(dark, stone);
+                            g.TranslateTransform(3f, 2f);
+                        }
+                    }
+                    g.Clip = saved;
+                    saved.Dispose();
+                }
                 using (var edge = new Pen(Color.FromArgb(28, 26, 24), 3)) g.DrawPath(edge, stone);
             }
             using (var carve = new GraphicsPath())
@@ -555,57 +596,279 @@ namespace DeathRecapPoster
                 g.DrawLines(crack, new[] { new PointF(70, 200), new PointF(80, 210), new PointF(76, 224) });
             }
             using (var slab = new SolidBrush(Color.FromArgb(40, 37, 34))) g.FillRectangle(slab, 48, 244, 194, 14);
+            using (var base_ = new GraphicsPath())
+            using (Bitmap grain = Grain(200, 20, 11))
+            {
+                base_.AddRectangle(new RectangleF(48, 244, 194, 14));
+                Textured(g, base_, grain, 45, 242);
+            }
             using (var slabLight = new Pen(Color.FromArgb(78, 73, 67), 1.5f)) g.DrawLine(slabLight, 48, 244.5f, 242, 244.5f);
             // R · I · P carved along the arch, above the class's emblem
             Curved(g, family, "R·I·P", 21, 145, 142, 58, 7);
-            Inlay(g, 145, 141, 42.5f, false);
-            ClassArt.Draw(g, d.CharClass, 100, 96, 90);
-            Inlay(g, 145, 141, 42.5f, true);
+            WornBadge(g, d.CharClass, 145, 141, 90);
             // Which death of the session this is, in Roman numerals, cut into the stone and lit from within.
             if (d.Number > 0) Energy(g, family, Roman(d.Number), 34, 145, 234, ClassArt.ColorOf(d.CharClass));
         }
 
         /// <summary>
-        /// Sets a round emblem (centre cx, cy, radius r) into the stone. Before it is drawn: the
-        /// cut around it, shadowed above and lit below. After: a shadow inside its upper edge, and
-        /// a slight dimming, so it sits down in the stone instead of on it.
+        /// The class's badge as worn enamel set into the stone, centred on (cx, cy), size across:
+        /// the class colour darkening toward the rim, grain, patches worn thin where the stone shows
+        /// through, the symbol raised with a bevel and a few chips, a weathered ring, and the cut
+        /// around it. Built pixel by pixel as one see-through layer.
         /// </summary>
-        static void Inlay(Graphics g, float cx, float cy, float r, bool after)
+        static void WornBadge(Graphics g, string logged, float cx, float cy, float size)
         {
-            if (!after)
+            int n = (int)Math.Ceiling(size) + 16;
+            float k = size / 64f, r = 29 * k, half = n / 2f, s = k / 1.875f;  // s: sizes were tuned at 120
+            var a = new float[n * n];
+            var gr = new float[n * n];
+            var gg = new float[n * n];
+            var gb = new float[n * n];
+            using (var symbol = new Bitmap(n, n, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
             {
-                using (var lip = new Pen(Color.FromArgb(80, 190, 180, 168), 3f)) g.DrawEllipse(lip, cx - r + 1f, cy - r + 1.5f, 2 * r, 2 * r);
-                using (var shade = new Pen(Color.FromArgb(170, 10, 9, 8), 4f)) g.DrawEllipse(shade, cx - r - 0.8f, cy - r - 1.2f, 2 * r, 2 * r);
-                return;
-            }
-            using (var circle = new GraphicsPath())
-            {
-                circle.AddEllipse(cx - r, cy - r, 2 * r, 2 * r);
-                Region saved = g.Clip;
-                g.SetClip(circle, CombineMode.Intersect);
-                using (var dim = new SolidBrush(Color.FromArgb(40, 0, 0, 0))) g.FillEllipse(dim, cx - r, cy - r, 2 * r, 2 * r);
-                for (int i = 0; i < 3; i++)
+                using (Graphics sg = Graphics.FromImage(symbol)) ClassArt.DrawSymbol(sg, logged, half - 32 * k, half - 32 * k, size);
+                int[] px = ReadPixels(symbol);
+                for (int i = 0; i < px.Length; i++)
                 {
-                    using (var inner = new Pen(Color.FromArgb(70 - i * 20, 0, 0, 0), 4f + i * 4))
-                        g.DrawEllipse(inner, cx - r + 2.5f, cy - r + 3.5f, 2 * r, 2 * r);
+                    a[i] = ((px[i] >> 24) & 255) / 255f;
+                    gr[i] = ((px[i] >> 16) & 255) / 255f;
+                    gg[i] = ((px[i] >> 8) & 255) / 255f;
+                    gb[i] = (px[i] & 255) / 255f;
                 }
-                g.Clip = saved;
-                saved.Dispose();
+            }
+            var lum = new float[n * n];
+            for (int i = 0; i < lum.Length; i++) lum[i] = (0.3f * gr[i] + 0.59f * gg[i] + 0.11f * gb[i]) * a[i];
+            float[] soft = Blur(a, n, 1, 2), softL = Blur(lum, n, 1, 2), noise = Speckle(n, 5 * s + 1, 11);
+            Color c = ClassArt.ColorOf(logged);
+            float cr = c.R / 255f, cg = c.G / 255f, cb = c.B / 255f;
+            var argb = new int[n * n];
+            for (int y = 0; y < n; y++)
+            {
+                for (int x = 0; x < n; x++)
+                {
+                    int i = y * n + x;
+                    float dx = x + 0.5f - half, dy = y + 0.5f - half, dist = (float)Math.Sqrt(dx * dx + dy * dy);
+                    float ang = (float)Math.Atan2(dy, dx), m = a[i], nz = noise[i];
+                    // light from the upper left, on the symbol's outline and between its parts
+                    float lit = 0.7f * (Sample(soft, n, x + 1, y) - Sample(soft, n, x - 1, y) + Sample(soft, n, x, y + 1) - Sample(soft, n, x, y - 1))
+                              + 0.56f * (Sample(softL, n, x + 1, y) - Sample(softL, n, x - 1, y) + Sample(softL, n, x, y + 1) - Sample(softL, n, x, y - 1));
+                    // the enamel, darker toward the rim, worn thin in patches
+                    float t = Math.Min(1, dist / r), depth = 0.42f + (0.26f - 0.42f) * t * t;
+                    float er = cr * depth, eg = cg * depth, eb = cb * depth;
+                    float shadow = Sample(soft, n, x - 1.5f * s, y - 2f * s) * 0.45f * (1 - m);
+                    er *= 1 - shadow; eg *= 1 - shadow; eb *= 1 - shadow;
+                    float wear = Step01((nz + 0.15f) * 3f);
+                    float disc = Cover(r - 1.2f - dist), enamel = disc * (1 - wear * 0.35f);
+                    // the raised symbol: bevelled, grainy, a few chips showing the enamel
+                    float sh = 0.85f + lit * 2.4f + nz * 0.10f;
+                    float pr = gr[i] * sh, pg = gg[i] * sh, pb = gb[i] * sh;
+                    float chip = m * (nz > 0.55f ? 0.6f : 0);
+                    pr += (er - pr) * chip; pg += (eg - pg) * chip; pb += (eb - pb) * chip;
+                    float fr = er + (pr - er) * m, fg = eg + (pg - eg) * m, fb = eb + (pb - eb) * m;
+                    float fa = disc * (enamel / Math.Max(disc, 0.001f) + (1 - enamel / Math.Max(disc, 0.001f)) * m);
+                    // layers, bottom up, premultiplied: the cut, the enamel and symbol, the ring
+                    float cut = Band(dist, r + 1.6f, r + 3.2f) * 0.5f;
+                    float or = 0, og = 0, ob = 0, oa = cut;
+                    or = fr * fa + or * (1 - fa); og = fg * fa + og * (1 - fa); ob = fb * fa + ob * (1 - fa); oa = fa + oa * (1 - fa);
+                    float ring = Band(dist, r - 1.6f, r + 1.6f) * (nz > 0.5f ? 0.55f : 1f);
+                    float face = 0.75f + 0.25f * (float)Math.Cos(ang + 2.36f);
+                    or = cr * face * ring + or * (1 - ring); og = cg * face * ring + og * (1 - ring); ob = cb * face * ring + ob * (1 - ring); oa = ring + oa * (1 - ring);
+                    if (oa <= 0.002f) continue;
+                    argb[i] = (Byte(oa) << 24) | (Byte(or / oa) << 16) | (Byte(og / oa) << 8) | Byte(ob / oa);
+                }
+            }
+            using (var layer = new Bitmap(n, n, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                WritePixels(layer, argb);
+                g.DrawImage(layer, cx - half, cy - half, n, n);
             }
         }
 
-        /// <summary>Low mist drifting around the foot of the headstone.</summary>
+        static int Byte(float v)
+        {
+            return Math.Max(0, Math.Min(255, (int)(v * 255 + 0.5f)));
+        }
+
+        static float Cover(float d)
+        {
+            return Math.Max(0, Math.Min(1, d + 0.5f));
+        }
+
+        /// <summary>How much of a pixel at distance d lies between a and b.</summary>
+        static float Band(float d, float a, float b)
+        {
+            return Math.Min(Cover(d - a), Cover(b - d));
+        }
+
+        static float Step01(float t)
+        {
+            t = Math.Max(0, Math.Min(1, t));
+            return t * t * (3 - 2 * t);
+        }
+
+        /// <summary>v at (x, y), blended between pixels; 0 outside.</summary>
+        static float Sample(float[] v, int n, float x, float y)
+        {
+            int x0 = (int)Math.Floor(x), y0 = (int)Math.Floor(y);
+            float tx = x - x0, ty = y - y0;
+            float top = Pixel(v, n, x0, y0) + (Pixel(v, n, x0 + 1, y0) - Pixel(v, n, x0, y0)) * tx;
+            float bottom = Pixel(v, n, x0, y0 + 1) + (Pixel(v, n, x0 + 1, y0 + 1) - Pixel(v, n, x0, y0 + 1)) * tx;
+            return top + (bottom - top) * ty;
+        }
+
+        static float Pixel(float[] v, int n, int x, int y)
+        {
+            return x < 0 || y < 0 || x >= n || y >= n ? 0 : v[y * n + x];
+        }
+
+        /// <summary>A box blur of radius r, passes times over.</summary>
+        static float[] Blur(float[] v, int n, int r, int passes)
+        {
+            float[] cur = v;
+            for (int p = 0; p < passes; p++)
+            {
+                var across = new float[n * n];
+                var down = new float[n * n];
+                for (int y = 0; y < n; y++)
+                {
+                    for (int x = 0; x < n; x++)
+                    {
+                        float sum = 0;
+                        for (int j = -r; j <= r; j++) sum += Pixel(cur, n, x + j, y);
+                        across[y * n + x] = sum / (2 * r + 1);
+                    }
+                }
+                for (int y = 0; y < n; y++)
+                {
+                    for (int x = 0; x < n; x++)
+                    {
+                        float sum = 0;
+                        for (int j = -r; j <= r; j++) sum += Pixel(across, n, x, y + j);
+                        down[y * n + x] = sum / (2 * r + 1);
+                    }
+                }
+                cur = down;
+            }
+            return cur;
+        }
+
+        /// <summary>Soft blotches the size of cell, with grain on top: values about -1 to 1.</summary>
+        static float[] Speckle(int n, float cell, int seed)
+        {
+            var rnd = new Random(seed);
+            float[,] l = Lattice(rnd, (int)(n / cell) + 3, (int)(n / cell) + 3);
+            var v = new float[n * n];
+            for (int y = 0; y < n; y++)
+            {
+                for (int x = 0; x < n; x++) v[y * n + x] = Smooth(l, x / cell, y / cell) * 0.7f + (float)(rnd.NextDouble() * 2 - 1) * 0.3f;
+            }
+            return v;
+        }
+
+        static int[] ReadPixels(Bitmap bmp)
+        {
+            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var px = new int[bmp.Width * bmp.Height];
+            try
+            {
+                for (int y = 0; y < bmp.Height; y++) System.Runtime.InteropServices.Marshal.Copy(data.Scan0 + y * data.Stride, px, y * bmp.Width, bmp.Width);
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+            return px;
+        }
+
+        static void WritePixels(Bitmap bmp, int[] px)
+        {
+            var data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                for (int y = 0; y < bmp.Height; y++) System.Runtime.InteropServices.Marshal.Copy(px, y * bmp.Width, data.Scan0 + y * data.Stride, bmp.Width);
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+        }
+
+        /// <summary>
+        /// A low mound of earth the headstone stands in: it covers the foot of the base, with a
+        /// shadow where stone meets earth, and fades into the dark at its sides.
+        /// </summary>
+        static void Ground(Graphics g)
+        {
+            using (var mound = new GraphicsPath())
+            {
+                mound.AddBezier(-20, 284, 40, 242, 250, 236, 330, 284);
+                mound.AddLine(330, 284, 330, H + 10);
+                mound.AddLine(330, H + 10, -20, H + 10);
+                mound.CloseFigure();
+                using (var earth = new LinearGradientBrush(new RectangleF(0, 248, 10, 52), Color.FromArgb(44, 37, 31), Color.FromArgb(16, 13, 11), 90f))
+                    g.FillPath(earth, mound);
+                using (Bitmap grain = Grain(360, 60, 17)) Textured(g, mound, grain, -20, 246);
+                // the base sinks in: a dark seam where it meets the earth
+                Region saved = g.Clip;
+                g.SetClip(mound, CombineMode.Intersect);
+                Glow(g, new RectangleF(30, 244, 230, 22), Color.FromArgb(190, 6, 5, 4));
+                g.Clip = saved;
+                saved.Dispose();
+                // the mound's crest catches a little light, and its ends fade into the dark
+                using (var crest = new Pen(Color.FromArgb(40, 150, 136, 120), 1.2f))
+                {
+                    using (var top = new GraphicsPath())
+                    {
+                        top.AddBezier(-20, 284, 40, 242, 250, 236, 330, 284);
+                        g.DrawPath(crest, top);
+                    }
+                }
+                using (var fade = new LinearGradientBrush(new RectangleF(250, 0, 80, 10), Color.FromArgb(0, 18, 14, 12), Color.FromArgb(255, 18, 14, 12), 0f))
+                {
+                    g.SetClip(mound, CombineMode.Intersect);
+                    g.FillRectangle(fade, 251, 240, 80, 70);
+                    g.ResetClip();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Low mist around the foot of the headstone: densest on the ground beside it, thinning out
+        /// smoothly upward and to the sides over a long way, broken into soft wisps.
+        /// </summary>
         static void Mist(Graphics g)
         {
-            float[][] puffs =
+            const int w = 800, h = 130, left = -200, top = 160;
+            const float groundX = 145 - left, groundY = 252 - top;
+            var rnd = new Random(23);
+            float[,] wisps = Lattice(rnd, w / 48 + 3, h / 18 + 3), drift = Lattice(rnd, w / 20 + 3, h / 10 + 3);
+            var argb = new int[w * h];
+            for (int y = 0; y < h; y++)
             {
-                new float[] { 10, 224, 150, 46, 85 },
-                new float[] { 96, 234, 190, 42, 95 },
-                new float[] { 200, 226, 150, 44, 80 },
-                new float[] { 50, 246, 200, 26, 70 },
-                new float[] { 300, 238, 170, 36, 45 },
-            };
-            foreach (float[] m in puffs) Glow(g, new RectangleF(m[0], m[1], m[2], m[3]), Color.FromArgb((int)m[4], 170, 160, 158));
+                float dy = y - groundY;
+                float up = dy < 0 ? (float)Math.Exp(-(dy * dy) / (2 * 38f * 38f)) : (float)Math.Exp(-(dy * dy) / (2 * 16f * 16f));
+                for (int x = 0; x < w; x++)
+                {
+                    float dx = x - groundX;
+                    float side = (float)Math.Exp(-(dx * dx) / (2 * 230f * 230f)) * Math.Min(1f, (w - 1 - x) / 140f);  // no hard edge on the right
+                    float n = 0.62f + 0.28f * Smooth(wisps, x / 48f, y / 18f) + 0.10f * Smooth(drift, x / 20f, y / 10f);
+                    int alpha = (int)(46 * up * side * Math.Max(0f, n));
+                    argb[y * w + x] = (Math.Min(255, alpha) << 24) | (170 << 16) | (160 << 8) | 158;
+                }
+            }
+            using (var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                var data = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                try
+                {
+                    for (int y = 0; y < h; y++) System.Runtime.InteropServices.Marshal.Copy(argb, y * w, data.Scan0 + y * data.Stride, w);
+                }
+                finally
+                {
+                    bmp.UnlockBits(data);
+                }
+                g.DrawImage(bmp, left, top, w, h);
+            }
         }
 
         /// <summary>
@@ -678,6 +941,76 @@ namespace DeathRecapPoster
         static Color Mix(Color a, Color b, float t)
         {
             return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
+
+        /// <summary>Draws grain over the area inside path, its top left corner at (x, y), pixel for pixel.</summary>
+        static void Textured(Graphics g, GraphicsPath path, Bitmap grain, float x, float y)
+        {
+            Region saved = g.Clip;
+            InterpolationMode mode = g.InterpolationMode;
+            g.SetClip(path, CombineMode.Intersect);
+            g.InterpolationMode = InterpolationMode.NearestNeighbor;
+            g.DrawImage(grain, x, y, grain.Width, grain.Height);
+            g.InterpolationMode = mode;
+            g.Clip = saved;
+            saved.Dispose();
+        }
+
+        /// <summary>
+        /// Weathered stone, as a see-through layer: broad mottling, finer blotches, grain, and the
+        /// odd pit or fleck. Lighter spots are white and darker ones black, at an alpha for how
+        /// strong they are. The same seed gives the same stone.
+        /// </summary>
+        static Bitmap Grain(int w, int h, int seed)
+        {
+            var rnd = new Random(seed);
+            float[,] coarse = Lattice(rnd, w / 16 + 3, h / 16 + 3), fine = Lattice(rnd, w / 5 + 3, h / 5 + 3);
+            var argb = new int[w * h];
+            for (int y = 0; y < h; y++)
+            {
+                for (int x = 0; x < w; x++)
+                {
+                    float v = Smooth(coarse, x / 16f, y / 16f) * 26 + Smooth(fine, x / 5f, y / 5f) * 12 + (float)(rnd.NextDouble() * 2 - 1) * 15;
+                    double pit = rnd.NextDouble();
+                    if (pit < 0.007) v -= 45;
+                    else if (pit < 0.010) v += 25;
+                    int alpha = Math.Min(90, (int)(Math.Abs(v) * 1.0f));
+                    argb[y * w + x] = (alpha << 24) | (v >= 0 ? 0xFFFFFF : 0);
+                }
+            }
+            var bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var data = bmp.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                for (int y = 0; y < h; y++) System.Runtime.InteropServices.Marshal.Copy(argb, y * w, data.Scan0 + y * data.Stride, w);
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+            return bmp;
+        }
+
+        static float[,] Lattice(Random rnd, int w, int h)
+        {
+            var l = new float[w, h];
+            for (int x = 0; x < w; x++)
+            {
+                for (int y = 0; y < h; y++) l[x, y] = (float)(rnd.NextDouble() * 2 - 1);
+            }
+            return l;
+        }
+
+        /// <summary>The lattice's values blended smoothly between its points, at (x, y) in lattice units.</summary>
+        static float Smooth(float[,] l, float x, float y)
+        {
+            int x0 = (int)x, y0 = (int)y;
+            float tx = x - x0, ty = y - y0;
+            tx = tx * tx * (3 - 2 * tx);
+            ty = ty * ty * (3 - 2 * ty);
+            float top = l[x0, y0] + (l[x0 + 1, y0] - l[x0, y0]) * tx;
+            float bottom = l[x0, y0 + 1] + (l[x0 + 1, y0 + 1] - l[x0, y0 + 1]) * tx;
+            return top + (bottom - top) * ty;
         }
 
         /// <summary>A dark plaque with a bronze rim, centred on cx below top, with text in small capitals.</summary>
