@@ -424,17 +424,17 @@ namespace DeathRecapPoster
                 for (int i = 0; i < 8; i++)
                 {
                     double a = i * Math.PI / 4;
-                    DrawSmallCaps(g, family, name, px, glow, cx + 3 * (float)Math.Cos(a), 110 + dy + 3 * (float)Math.Sin(a), true);
+                    DrawSmallCaps(g, family, name, px, glow, cx + 3 * (float)Math.Cos(a), 96 + dy + 3 * (float)Math.Sin(a), true);
                 }
             }
-            using (var shadow = new SolidBrush(Color.FromArgb(210, 0, 0, 0))) DrawSmallCaps(g, family, name, px, shadow, cx + 2, 113 + dy, true);
-            using (var red = new SolidBrush(Blood)) DrawSmallCaps(g, family, name, px, red, cx, 110 + dy, true);
+            using (var shadow = new SolidBrush(Color.FromArgb(210, 0, 0, 0))) DrawSmallCaps(g, family, name, px, shadow, cx + 2, 99 + dy, true);
+            using (var red = new SolidBrush(Blood)) DrawSmallCaps(g, family, name, px, red, cx, 96 + dy, true);
 
             // The level and the zone are the key parts: heavier and brighter than the words around them.
             string level = d.CharLevel.ToString(CultureInfo.InvariantCulture);
             string lead = d.Suicide ? "fell to their own hand in " : "fell in ", zone = GameState.Where(d);
-            if (known) Plaque(g, PlaqueSerif(), "Level ", level, "", cx, 132 + dy, room);  // the emblem on the stone says the class
-            else Plaque(g, PlaqueSerif(), lead, zone, "", cx, 132 + dy, room);
+            if (known) Plaque(g, PlaqueSerif(), "Level ", level, "", cx, 124 + dy, room);  // the emblem on the stone says the class
+            else Plaque(g, PlaqueSerif(), lead, zone, "", cx, 124 + dy, room);
             if (known)
             {
                 float size = 32;
@@ -453,7 +453,7 @@ namespace DeathRecapPoster
                 using (var dim = new SolidBrush(BoneDim))
                 using (var bright = new SolidBrush(Highlight))
                 {
-                    float x = cx - (Width(g, lead, plain) + Width(g, zone, strong)) / 2, baseline = 222 + dy;
+                    float x = cx - (Width(g, lead, plain) + Width(g, zone, strong)) / 2, baseline = 224 + dy;
                     g.DrawString(lead, plain, dim, x, baseline - Ascent(plain), Typo);
                     // heavier than the font's bold: its outline traced in the same colour
                     using (var heavy = new GraphicsPath())
@@ -1043,10 +1043,10 @@ namespace DeathRecapPoster
             before = before.ToUpperInvariant();
             mark = mark.ToUpperInvariant();
             after = after.ToUpperInvariant();
-            float px = 24;
-            Func<float, float> width = size => SmallCapsWidth(g, family, before, size, FontStyle.Regular) + SmallCapsWidth(g, family, mark, size, FontStyle.Bold) + SmallCapsWidth(g, family, after, size, FontStyle.Regular);
-            while (px > 14 && width(px) > room - 60) px -= 2;
-            float text = width(px), w = text + 60, h = 48;
+            float px = 28, big = 1.3f;  // the mark (the level) a size bigger than the words
+            Func<float, float> width = size => SmallCapsWidth(g, family, before, size, FontStyle.Regular) + SmallCapsWidth(g, family, mark, size * big, FontStyle.Bold) + SmallCapsWidth(g, family, after, size, FontStyle.Regular);
+            while (px > 14 && width(px) > room - 76) px -= 2;
+            float text = width(px), w = text + 76, h = 60;
             var r = new RectangleF(cx - w / 2, top, w, h);
             using (var fill = new SolidBrush(Color.FromArgb(230, 26, 18, 15))) g.FillRectangle(fill, r);
             using (var rim = new Pen(Bronze, 2.5f)) g.DrawRectangle(rim, r.X, r.Y, r.Width, r.Height);
@@ -1054,17 +1054,19 @@ namespace DeathRecapPoster
             using (var cap = new SolidBrush(Bronze))
             {
                 foreach (float x in new[] { r.Left, r.Right })
-                    g.FillPolygon(cap, new[] { new PointF(x, r.Top + h / 2 - 9), new PointF(x + 9, r.Top + h / 2), new PointF(x, r.Top + h / 2 + 9), new PointF(x - 9, r.Top + h / 2) });
+                    g.FillPolygon(cap, new[] { new PointF(x, r.Top + h / 2 - 10), new PointF(x + 10, r.Top + h / 2), new PointF(x, r.Top + h / 2 + 10), new PointF(x - 10, r.Top + h / 2) });
             }
             using (var b = new SolidBrush(Bone))
             using (var hi = new SolidBrush(Highlight))
             {
+                // one baseline, with the big figures' capitals centred in the box
+                float baseline = top + h / 2 + px * big * 0.34f;
                 float x = cx - text / 2;
-                Outlined(g, family, before, px, FontStyle.Regular, b, x, top + 32);
+                Outlined(g, family, before, px, FontStyle.Regular, b, x, baseline);
                 x += SmallCapsWidth(g, family, before, px, FontStyle.Regular);
-                Outlined(g, family, mark, px, FontStyle.Bold, hi, x, top + 32);
-                x += SmallCapsWidth(g, family, mark, px, FontStyle.Bold);
-                Outlined(g, family, after, px, FontStyle.Regular, b, x, top + 32);
+                Outlined(g, family, mark, px * big, FontStyle.Bold, hi, x, baseline);
+                x += SmallCapsWidth(g, family, mark, px * big, FontStyle.Bold);
+                Outlined(g, family, after, px, FontStyle.Regular, b, x, baseline);
             }
         }
 
