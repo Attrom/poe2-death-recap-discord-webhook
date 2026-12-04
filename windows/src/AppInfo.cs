@@ -8,9 +8,9 @@ using System.Text;
 [assembly: AssemblyTitle("Death Recap Poster")]
 [assembly: AssemblyProduct("Death Recap Poster")]
 [assembly: AssemblyDescription("Posts your Path of Exile 2 deaths to Discord. Not affiliated with or endorsed by Grinding Gear Games.")]
-[assembly: AssemblyVersion("0.6.0.0")]
-[assembly: AssemblyFileVersion("0.6.0.0")]
-[assembly: AssemblyInformationalVersion("0.6.0")]
+[assembly: AssemblyVersion("0.7.0.0")]
+[assembly: AssemblyFileVersion("0.7.0.0")]
+[assembly: AssemblyInformationalVersion("0.7.0")]
 // Makes the runtime use .NET 4.8 defaults (for example the system's TLS settings).
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
@@ -19,7 +19,7 @@ namespace DeathRecapPoster
     internal static class AppInfo
     {
         public const string Name = "Death Recap Poster";
-        public const string Version = "0.6.0";
+        public const string Version = "0.7.0";
         public const string NotAffiliated = "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.";
 
         public static Version AssemblyVersion

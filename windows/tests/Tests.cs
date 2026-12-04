@@ -2406,7 +2406,7 @@ namespace DeathRecapPoster.Tests
             string json = Json.Serialize(Embeds.DeathMessage(d), false);
             Check(json.Contains("\"content\":\"Hero fell in Decay\""), "the headline: " + json);
             Check(json.Contains("\"description\":\"Hero fell in Decay. Level 90 Ranger. 3rd death this session.\""), "the card's alt text: who, where, the count");
-            Check(json.Contains("\"image\":{\"url\":\"attachment://death-summary.png\"}"), "the card is the picture");
+            Check(json.Contains("\"image\":{\"url\":\"attachment://death-card.png\"}") && json.Contains("\"filename\":\"death-card.png\""), "the card is the picture");
             Check(!json.Contains("\"title\""), "no title");
             Check(json.Contains("\"color\":8038458"), "the class colour (Ranger) as the side bar");
             Check(json.Contains("\"allowed_mentions\":{\"parse\":[]}"), "no mentions");
@@ -2424,7 +2424,10 @@ namespace DeathRecapPoster.Tests
             Check(!json.Contains("Level") && !json.Contains("death this session"), "no level, and a first death has no count");
             json = Json.Serialize(Embeds.TextMessage(SampleDeath()), false);
             Check(json.Contains("Hero fell in Decay") && json.Contains("**Level 90 Ranger**") && json.Contains("3rd death this session") && !json.Contains("attachment://"), "without a card: the same in text");
-            string shot = Json.Serialize(Embeds.ScreenshotMessage(SampleDeath()), false);
+            string shot = Json.Serialize(Embeds.ScreenshotMessage(SampleDeath(), true), false);
+            Check(shot.Contains("attachment://death-card.png") && shot.Contains("\"id\":1,\"filename\":\"death-summary.png\""), "the Death Summary message: the card, then the screenshot as a second picture");
+            string noCard = Json.Serialize(Embeds.ScreenshotMessage(SampleDeath(), false), false);
+            Check(noCard.Contains("**Level 90 Ranger**") && noCard.Contains("\"id\":0,\"filename\":\"death-summary.png\"") && !noCard.Contains("death-card"), "without a card: the death in text, with the screenshot");
             Check(shot.Contains("\"image\":{\"url\":\"attachment://death-summary.png\"}") && shot.Contains("\"allowed_mentions\""), "the Death Summary message has the image, and pings no one");
             byte[] png = Embeds.TestImage();
             Check(png.Length > 100 && png[0] == 0x89 && png[1] == (byte)'P', "test image is a PNG");
@@ -3753,15 +3756,15 @@ namespace DeathRecapPoster.Tests
                     Check(Pump(() => server.Count == 1, 5000), "the Death Summary is posted");
                     Equal("POST", server.Last.Method, "as the death's message");
                     Check(server.Last.BodyText.Contains("Hero fell in"), "which carries the death");
-                    byte[] png = server.Last.Part("files[0]");
+                    Check(server.Last.Part("files[0]") != null, "with the card");
+                    byte[] png = server.Last.Shot;
                     Check(png != null, "with the picture");
                     if (png != null)
                     {
                         using (var bmp = new Bitmap(new MemoryStream(png)))
                         {
                             RectangleF panel = WhereGameDraws(DeathScreen.PanelRef, gameRect.Width, gameRect.Height, 1);
-                            float pw = Math.Max(880, panel.Width), ph = (float)Math.Round(300 * pw / 880) + 6 + panel.Height;
-                            Check(Math.Abs(bmp.Width - pw) <= 3 && Math.Abs(bmp.Height - ph) <= 3, "the picture is the card above the Death Summary panel: " + bmp.Width + "x" + bmp.Height);
+                            Check(Math.Abs(bmp.Width - panel.Width) <= 3 && Math.Abs(bmp.Height - panel.Height) <= 3, "the picture is the Death Summary panel: " + bmp.Width + "x" + bmp.Height);
                         }
                     }
                     Check(engine.Armed == null && !engine.HookInstalled, "watching stops after the Death Summary");
@@ -4385,14 +4388,14 @@ namespace DeathRecapPoster.Tests
                     Equal("/api/webhooks/1/tok?wait=true", r.Target, "to the webhook");
                     Check(r.BodyText.Contains("fell in Decay"), "the message carries the death's text");
                     Check(r.BodyText.Contains("attachment://death-summary.png"), "embed shows the image");
-                    byte[] png = r.Part("files[0]");
+                    byte[] png = r.Shot;
                     Check(png != null && png.Length > 0, "png part present");
                     if (png != null)
                     {
                         using (var bmp = new Bitmap(new MemoryStream(png)))
                         {
                             RectangleF panel = WhereGameDraws(DeathScreen.PanelRef, gameRect.Width, gameRect.Height, 1);
-                            Check(Math.Abs(bmp.Width - Math.Max(880, panel.Width)) <= 3, "the image is the card above the Death Summary panel: " + bmp.Width);
+                            Check(Math.Abs(bmp.Width - panel.Width) <= 3, "the image is the Death Summary panel: " + bmp.Width);
                         }
                     }
                     Equal(1, captured.Count, "one capture");
@@ -5241,16 +5244,10 @@ namespace DeathRecapPoster.Tests
                 get { return Encoding.UTF8.GetString(Body); }
             }
 
-            /// <summary>The posted picture if it has the Death Summary under the card, else null (no picture, or the card alone).</summary>
+            /// <summary>The Death Summary screenshot posted after the card (files[1]), or null for a post of the card alone.</summary>
             public byte[] Shot
             {
-                get
-                {
-                    byte[] png = Part("files[0]");
-                    if (png == null || png.Length < 24) return null;
-                    int height = (png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23];
-                    return height > 300 ? png : null;
-                }
+                get { return Part("files[1]"); }
             }
 
             public byte[] Part(string name)

@@ -29,6 +29,7 @@ namespace DeathRecapPoster
     internal sealed class DiscordClient
     {
         public const string ImageName = "death-summary.png";
+        public const string CardName = "death-card.png";
         static readonly string[] Prefixes =
         {
             "https://discord.com/api/webhooks/",
@@ -87,8 +88,11 @@ namespace DeathRecapPoster
             return basePath + suffix + (parts.Count > 0 ? "?" + string.Join("&", parts.ToArray()) : "");
         }
 
-        /// <summary>Posts a message (with an optional PNG) and returns its id.</summary>
-        public string Send(Dictionary<string, object> payload, byte[] png)
+        /// <summary>
+        /// Posts a message and returns its id. The PNGs (null ones skipped) are sent as files[0],
+        /// files[1] ..., named as the payload's "attachments" give them.
+        /// </summary>
+        public string Send(Dictionary<string, object> payload, params byte[][] png)
         {
             var p = new Dictionary<string, object>(payload);
             bool profile = false;
@@ -120,7 +124,7 @@ namespace DeathRecapPoster
             return null;
         }
 
-        public void Edit(string messageId, Dictionary<string, object> payload, byte[] png)
+        public void Edit(string messageId, Dictionary<string, object> payload, params byte[][] png)
         {
             Request("PATCH", Url("/messages/" + Uri.EscapeDataString(messageId), false), payload, png);
         }
@@ -131,26 +135,56 @@ namespace DeathRecapPoster
             Request("DELETE", Url("/messages/" + Uri.EscapeDataString(messageId), false), null, null);
         }
 
-        static byte[] Multipart(string boundary, string json, byte[] png)
+        static byte[] Multipart(string boundary, Dictionary<string, object> payload, List<byte[]> files)
         {
             using (var ms = new MemoryStream())
             {
                 var utf8 = new UTF8Encoding(false);
                 byte[] head = utf8.GetBytes(
                     "--" + boundary + "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n" +
-                    "Content-Type: application/json\r\n\r\n" + json + "\r\n" +
-                    "--" + boundary + "\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"" + ImageName + "\"\r\n" +
-                    "Content-Type: image/png\r\n\r\n");
-                byte[] tail = utf8.GetBytes("\r\n--" + boundary + "--\r\n");
+                    "Content-Type: application/json\r\n\r\n" + Json.Serialize(payload, false));
                 ms.Write(head, 0, head.Length);
-                ms.Write(png, 0, png.Length);
+                for (int i = 0; i < files.Count; i++)
+                {
+                    byte[] part = utf8.GetBytes(
+                        "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"files[" + i + "]\"; filename=\"" + FileName(payload, i) + "\"\r\n" +
+                        "Content-Type: image/png\r\n\r\n");
+                    ms.Write(part, 0, part.Length);
+                    ms.Write(files[i], 0, files[i].Length);
+                }
+                byte[] tail = utf8.GetBytes("\r\n--" + boundary + "--\r\n");
                 ms.Write(tail, 0, tail.Length);
                 return ms.ToArray();
             }
         }
 
-        Dictionary<string, object> Request(string method, string url, Dictionary<string, object> payload, byte[] png)
+        /// <summary>The name of file i, as the payload's "attachments" give it; death-summary.png if they don't.</summary>
+        static string FileName(Dictionary<string, object> payload, int i)
         {
+            object list;
+            if (payload.TryGetValue("attachments", out list) && list is List<object>)
+            {
+                foreach (object o in (List<object>)list)
+                {
+                    var a = o as Dictionary<string, object>;
+                    object id, name;
+                    if (a != null && a.TryGetValue("id", out id) && Convert.ToInt32(id, CultureInfo.InvariantCulture) == i && a.TryGetValue("filename", out name) && name != null)
+                        return Convert.ToString(name, CultureInfo.InvariantCulture);
+                }
+            }
+            return ImageName;
+        }
+
+        Dictionary<string, object> Request(string method, string url, Dictionary<string, object> payload, byte[][] png)
+        {
+            var files = new List<byte[]>();
+            if (png != null)
+            {
+                foreach (byte[] f in png)
+                {
+                    if (f != null) files.Add(f);
+                }
+            }
             byte[] body;
             string contentType;
             if (payload == null)
@@ -158,7 +192,7 @@ namespace DeathRecapPoster
                 body = null;
                 contentType = null;
             }
-            else if (png == null)
+            else if (files.Count == 0)
             {
                 string json = Json.Serialize(payload, false);
                 body = new UTF8Encoding(false).GetBytes(json);
@@ -167,7 +201,7 @@ namespace DeathRecapPoster
             else
             {
                 string boundary = Guid.NewGuid().ToString("N");
-                body = Multipart(boundary, Json.Serialize(payload, false), png);
+                body = Multipart(boundary, payload, files);
                 contentType = "multipart/form-data; boundary=" + boundary;
             }
             for (int attempt = 0; attempt < 4; attempt++)
@@ -310,7 +344,12 @@ namespace DeathRecapPoster
         /// </summary>
         public static Dictionary<string, object> ForDeath(Death d)
         {
-            return WithImage(Obj("color", ClassArt.ColorOf(d.CharClass).ToArgb() & 0xFFFFFF));
+            return WithImage(Obj("color", Colour(d)), DiscordClient.CardName);
+        }
+
+        static int Colour(Death d)
+        {
+            return ClassArt.ColorOf(d.CharClass).ToArgb() & 0xFFFFFF;
         }
 
         /// <summary>
@@ -322,7 +361,7 @@ namespace DeathRecapPoster
             string who = d.CharLevel > 0 ? ("Level " + d.CharLevel + " " + (d.CharClass ?? "")).Trim() : "";
             string desc = who.Length > 0 ? "**" + who + "**" : "";
             if (d.Number > 1) desc += (desc.Length > 0 ? "\n" : "") + Ordinal(d.Number) + " death this session";
-            var embed = Obj("color", ClassArt.ColorOf(d.CharClass).ToArgb() & 0xFFFFFF);
+            var embed = Obj("color", Colour(d));
             if (desc.Length > 0) embed["description"] = desc;
             return Obj("content", Skull + " " + Headline(d), "embeds", One(embed), "allowed_mentions", NoMentions());
         }
@@ -345,8 +384,12 @@ namespace DeathRecapPoster
         /// <summary>The death's message: its headline, and its card (sent with it as the picture).</summary>
         public static Dictionary<string, object> DeathMessage(Death d)
         {
-            var card = Obj("id", 0, "filename", DiscordClient.ImageName, "description", CardText(d));
-            return Obj("content", Headline(d), "embeds", One(ForDeath(d)), "attachments", One(card), "allowed_mentions", NoMentions());
+            return Obj("content", Headline(d), "embeds", One(ForDeath(d)), "attachments", One(CardFile(d)), "allowed_mentions", NoMentions());
+        }
+
+        static Dictionary<string, object> CardFile(Death d)
+        {
+            return Obj("id", 0, "filename", DiscordClient.CardName, "description", CardText(d));
         }
 
         /// <summary>The card's alt text: what it shows, for screen readers.</summary>
@@ -360,22 +403,42 @@ namespace DeathRecapPoster
 
         static Dictionary<string, object> WithImage(Dictionary<string, object> embed)
         {
-            embed["image"] = Obj("url", "attachment://" + DiscordClient.ImageName);
+            return WithImage(embed, DiscordClient.ImageName);
+        }
+
+        static Dictionary<string, object> WithImage(Dictionary<string, object> embed, string file)
+        {
+            embed["image"] = Obj("url", "attachment://" + file);
             return embed;
         }
 
-        /// <summary>The death's message with its Death Summary screenshot (under the card, in one picture).</summary>
-        public static Dictionary<string, object> ScreenshotMessage(Death d)
+        /// <summary>
+        /// The death's message with its Death Summary: the card (files[0]) and the screenshot
+        /// (files[1]) as two pictures, so Discord shows each at its own size. Without a card, the
+        /// death in text with the screenshot (files[0]).
+        /// </summary>
+        public static Dictionary<string, object> ScreenshotMessage(Death d, bool withCard)
         {
-            return DeathMessage(d);
+            var summary = Obj("id", withCard ? 1 : 0, "filename", DiscordClient.ImageName, "description", d.Character + "'s Death Summary");
+            if (!withCard)
+            {
+                Dictionary<string, object> text = TextMessage(d);
+                text["embeds"] = One(WithImage((Dictionary<string, object>)((List<object>)text["embeds"])[0], DiscordClient.ImageName));
+                text["attachments"] = One(summary);
+                return text;
+            }
+            return Obj("content", Headline(d),
+                "embeds", new List<object> { ForDeath(d), WithImage(Obj("color", Colour(d)), DiscordClient.ImageName) },
+                "attachments", new List<object> { CardFile(d), summary },
+                "allowed_mentions", NoMentions());
         }
 
         /// <summary>The card as a PNG, or null if it couldn't be drawn (then the post is text).</summary>
-        public static byte[] CardPng(Death d, Bitmap summary)
+        public static byte[] CardPng(Death d)
         {
             try
             {
-                using (Bitmap card = DeathCard.Render(d, summary)) return ScreenCapture.Png(card);
+                using (Bitmap card = DeathCard.Render(d)) return ScreenCapture.Png(card);
             }
             catch (Exception e)
             {

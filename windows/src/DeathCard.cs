@@ -331,35 +331,20 @@ namespace DeathRecapPoster
     /// </summary>
     internal static class DeathCard
     {
-        const int W = 880, H = 300;
+        // Narrow enough that Discord, which shows pictures about 400 pixels wide, keeps the text readable.
+        const int W = 760, H = 300;
+        /// <summary>The middle of the text, right of the headstone.</summary>
+        const float Cx = 500;
         static readonly string[] Serifs = { "Palatino Linotype", "Book Antiqua", "Georgia", "Times New Roman" };
         static readonly Color Bronze = Color.FromArgb(138, 98, 56), BronzeDark = Color.FromArgb(74, 52, 28), BronzeLight = Color.FromArgb(196, 152, 92);
         static readonly Color Blood = Color.FromArgb(214, 52, 40), Bone = Color.FromArgb(226, 211, 176), BoneDim = Color.FromArgb(160, 142, 112);
         static readonly Color Highlight = Color.FromArgb(255, 238, 200);
 
-        public static Bitmap Render(Death d, Bitmap summary)
+        public static Bitmap Render(Death d)
         {
-            if (summary == null)
-            {
-                var card = new Bitmap(W, H);
-                using (Graphics g = Graphics.FromImage(card)) DrawCard(g, d);
-                return card;
-            }
-            int width = Math.Max(W, summary.Width);
-            int cardH = (int)Math.Round(H * width / (double)W);
-            const int gap = 6;
-            var both = new Bitmap(width, cardH + gap + summary.Height);
-            using (Graphics g = Graphics.FromImage(both))
-            {
-                g.Clear(Color.FromArgb(18, 14, 12));
-                GraphicsState s = g.Save();
-                g.ScaleTransform(width / (float)W, width / (float)W);
-                DrawCard(g, d);
-                g.Restore(s);
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.DrawImage(summary, (width - summary.Width) / 2, cardH + gap, summary.Width, summary.Height);
-            }
-            return both;
+            var card = new Bitmap(W, H);
+            using (Graphics g = Graphics.FromImage(card)) DrawCard(g, d);
+            return card;
         }
 
         static string serif;
@@ -396,19 +381,20 @@ namespace DeathRecapPoster
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             Stone(g);
-            Glow(g, new RectangleF(250, 30, 640, 240), Color.FromArgb(120, 160, 18, 18));
+            Glow(g, new RectangleF(210, 30, 580, 240), Color.FromArgb(120, 160, 18, 18));
             Vignette(g);
             Rail(g, 28);
             Rail(g, 272);
             string family = Serif();
             Headstone(g, d, family);
+            Mist(g);
 
-            const float cx = 565, room = 540;
+            const float cx = Cx, room = 470;
             // Without a level there is one line fewer: the rest sits lower, centred between the rails.
             bool known = d.CharLevel > 0;
             float dy = known ? 16 : 34;
             string name = d.Character ?? "";
-            float px = FitSmallCaps(g, family, name, 64, room);
+            float px = FitSmallCaps(g, family, name, 66, room);
             using (var glow = new SolidBrush(Color.FromArgb(34, 255, 60, 40)))
             {
                 for (int i = 0; i < 8; i++)
@@ -423,11 +409,11 @@ namespace DeathRecapPoster
             // The level and the zone are the key parts: heavier and brighter than the words around them.
             string level = d.CharLevel.ToString(CultureInfo.InvariantCulture);
             string lead = d.Suicide ? "fell to their own hand in " : "fell in ", zone = GameState.Where(d);
-            if (known) Plaque(g, family, "Level ", level, (" " + (d.CharClass ?? "")).TrimEnd(), cx, 130 + dy, room);
-            else Plaque(g, family, lead, zone, "", cx, 130 + dy, room);
+            if (known) Plaque(g, family, "Level ", level, (" " + (d.CharClass ?? "")).TrimEnd(), cx, 132 + dy, room);
+            else Plaque(g, family, lead, zone, "", cx, 132 + dy, room);
             if (known)
             {
-                float size = 28;
+                float size = 32;
                 Font plain, strong;
                 while (true)
                 {
@@ -443,7 +429,7 @@ namespace DeathRecapPoster
                 using (var dim = new SolidBrush(BoneDim))
                 using (var bright = new SolidBrush(Highlight))
                 {
-                    float x = cx - (Width(g, lead, plain) + Width(g, zone, strong)) / 2, baseline = 216 + dy;
+                    float x = cx - (Width(g, lead, plain) + Width(g, zone, strong)) / 2, baseline = 222 + dy;
                     g.DrawString(lead, plain, dim, x, baseline - Ascent(plain), Typo);
                     g.DrawString(zone, strong, bright, x + Width(g, lead, plain), baseline - Ascent(strong), Typo);
                 }
@@ -512,12 +498,12 @@ namespace DeathRecapPoster
             {
                 for (float x = 40; x < W - 20; x += 60)
                 {
-                    if (Math.Abs(x - 565) < 40) continue;
+                    if (Math.Abs(x - Cx) < 40) continue;
                     g.FillPolygon(stud, new[] { new PointF(x, y - 7), new PointF(x + 6, y), new PointF(x, y + 7), new PointF(x - 6, y) });
                     g.FillEllipse(studLight, x - 1.5f, y - 3.5f, 3, 3);
                 }
             }
-            SmallSkull(g, 565, y, 13);
+            SmallSkull(g, Cx, y, 13);
         }
 
         static void SmallSkull(Graphics g, float cx, float cy, float r)
@@ -570,19 +556,89 @@ namespace DeathRecapPoster
             }
             using (var slab = new SolidBrush(Color.FromArgb(40, 37, 34))) g.FillRectangle(slab, 48, 244, 194, 14);
             using (var slabLight = new Pen(Color.FromArgb(78, 73, 67), 1.5f)) g.DrawLine(slabLight, 48, 244.5f, 242, 244.5f);
-            using (var f = new Font(family, 22, FontStyle.Bold, GraphicsUnit.Pixel))
-            {
-                const string rip = "R · I · P";
-                float w = g.MeasureString(rip, f, PointF.Empty, Typo).Width, x = 145 - w / 2, y = 101 - Ascent(f);
-                using (var lit = new SolidBrush(Color.FromArgb(80, 170, 160, 150))) g.DrawString(rip, f, lit, x + 1, y + 1.2f, Typo);
-                using (var cut = new SolidBrush(Color.FromArgb(30, 28, 26))) g.DrawString(rip, f, cut, x, y, Typo);
-            }
-            ClassArt.Draw(g, d.CharClass, 100, 108, 90);
+            // R · I · P carved along the arch, above the class's emblem
+            Curved(g, family, "R·I·P", 21, 145, 142, 58, 7);
+            Inlay(g, 145, 141, 42.5f, false);
+            ClassArt.Draw(g, d.CharClass, 100, 96, 90);
+            Inlay(g, 145, 141, 42.5f, true);
             // Which death of the session this is, in Roman numerals, cut into the stone and lit from within.
-            if (d.Number > 0) Energy(g, family, Roman(d.Number), 30, 145, 236, ClassArt.ColorOf(d.CharClass));
+            if (d.Number > 0) Energy(g, family, Roman(d.Number), 34, 145, 234, ClassArt.ColorOf(d.CharClass));
         }
 
-        /// <summary>Text cut into the stone that glows with energy: a soft halo, a bright core, centred on cx.</summary>
+        /// <summary>
+        /// Sets a round emblem (centre cx, cy, radius r) into the stone. Before it is drawn: the
+        /// cut around it, shadowed above and lit below. After: a shadow inside its upper edge, and
+        /// a slight dimming, so it sits down in the stone instead of on it.
+        /// </summary>
+        static void Inlay(Graphics g, float cx, float cy, float r, bool after)
+        {
+            if (!after)
+            {
+                using (var lip = new Pen(Color.FromArgb(80, 190, 180, 168), 3f)) g.DrawEllipse(lip, cx - r + 1f, cy - r + 1.5f, 2 * r, 2 * r);
+                using (var shade = new Pen(Color.FromArgb(170, 10, 9, 8), 4f)) g.DrawEllipse(shade, cx - r - 0.8f, cy - r - 1.2f, 2 * r, 2 * r);
+                return;
+            }
+            using (var circle = new GraphicsPath())
+            {
+                circle.AddEllipse(cx - r, cy - r, 2 * r, 2 * r);
+                Region saved = g.Clip;
+                g.SetClip(circle, CombineMode.Intersect);
+                using (var dim = new SolidBrush(Color.FromArgb(40, 0, 0, 0))) g.FillEllipse(dim, cx - r, cy - r, 2 * r, 2 * r);
+                for (int i = 0; i < 3; i++)
+                {
+                    using (var inner = new Pen(Color.FromArgb(70 - i * 20, 0, 0, 0), 4f + i * 4))
+                        g.DrawEllipse(inner, cx - r + 2.5f, cy - r + 3.5f, 2 * r, 2 * r);
+                }
+                g.Clip = saved;
+                saved.Dispose();
+            }
+        }
+
+        /// <summary>Low mist drifting around the foot of the headstone.</summary>
+        static void Mist(Graphics g)
+        {
+            float[][] puffs =
+            {
+                new float[] { 10, 224, 150, 46, 85 },
+                new float[] { 96, 234, 190, 42, 95 },
+                new float[] { 200, 226, 150, 44, 80 },
+                new float[] { 50, 246, 200, 26, 70 },
+                new float[] { 300, 238, 170, 36, 45 },
+            };
+            foreach (float[] m in puffs) Glow(g, new RectangleF(m[0], m[1], m[2], m[3]), Color.FromArgb((int)m[4], 170, 160, 158));
+        }
+
+        /// <summary>
+        /// Text carved into the stone along a circle around (cx, cy): the letters stand on the
+        /// circle at radius r, upright at its top, spread evenly with spacing between them.
+        /// </summary>
+        static void Curved(Graphics g, string family, string text, float px, float cx, float cy, float r, float spacing)
+        {
+            using (var f = new Font(family, px, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var lit = new SolidBrush(Color.FromArgb(80, 170, 160, 150)))
+            using (var cut = new SolidBrush(Color.FromArgb(30, 28, 26)))
+            {
+                float ascent = Ascent(f), total = spacing * (text.Length - 1);
+                var widths = new float[text.Length];
+                for (int i = 0; i < text.Length; i++) total += widths[i] = Width(g, text[i].ToString(), f);
+                float at = -total / 2;
+                for (int i = 0; i < text.Length; i++)
+                {
+                    float angle = (float)((at + widths[i] / 2) / r * 180 / Math.PI);
+                    GraphicsState state = g.Save();
+                    g.TranslateTransform(cx, cy);
+                    g.RotateTransform(angle);
+                    g.TranslateTransform(-widths[i] / 2, -r - ascent);
+                    string c = text[i].ToString();
+                    g.DrawString(c, f, lit, 1, 1.2f, Typo);
+                    g.DrawString(c, f, cut, 0, 0, Typo);
+                    g.Restore(state);
+                    at += widths[i] + spacing;
+                }
+            }
+        }
+
+        /// <summary>Text cut into the stone and lit with energy from within, centred on cx.</summary>
         static void Energy(Graphics g, string family, string text, float px, float cx, float baseline, Color energy)
         {
             using (var ff = new FontFamily(family))
@@ -598,20 +654,22 @@ namespace DeathRecapPoster
                     path.Transform(m);
                 }
                 b = path.GetBounds();
-                Glow(g, RectangleF.Inflate(b, 44, 28), Color.FromArgb(160, energy));
-                // the cut: a dark groove just below the light
-                using (var groove = new Pen(Color.FromArgb(200, 14, 12, 11), 3.5f) { LineJoin = LineJoin.Round })
+                // the cut into the stone: a lit lip on its lower edge, a deep shadow on its upper edge,
+                // and a dark hollow around the letters, so the light sits down in the groove
+                using (var lip = new Pen(Color.FromArgb(70, 190, 180, 168), 3f) { LineJoin = LineJoin.Round })
                 {
-                    g.TranslateTransform(0.8f, 1.2f);
-                    g.DrawPath(groove, path);
-                    g.TranslateTransform(-0.8f, -1.2f);
+                    g.TranslateTransform(0.9f, 1.3f);
+                    g.DrawPath(lip, path);
+                    g.TranslateTransform(-0.9f, -1.3f);
                 }
-                for (int i = 6; i >= 1; i--)
+                using (var shade = new Pen(Color.FromArgb(150, 10, 9, 8), 3.5f) { LineJoin = LineJoin.Round })
                 {
-                    using (var halo = new Pen(Color.FromArgb(22 + (6 - i) * 13, energy), i * 2.6f) { LineJoin = LineJoin.Round })
-                        g.DrawPath(halo, path);
+                    g.TranslateTransform(-0.7f, -1.1f);
+                    g.DrawPath(shade, path);
+                    g.TranslateTransform(0.7f, 1.1f);
                 }
-                Color core = Mix(energy, Color.White, 0.72f);
+                using (var hollow = new Pen(Color.FromArgb(200, 18, 16, 15), 2.4f) { LineJoin = LineJoin.Round }) g.DrawPath(hollow, path);
+                Color core = Mix(energy, Color.White, 0.5f);
                 using (var fill = new LinearGradientBrush(RectangleF.Inflate(b, 0, 2), Color.White, core, 90f)) g.FillPath(fill, path);
                 using (var rim = new Pen(Mix(energy, Color.White, 0.35f), 1f) { LineJoin = LineJoin.Round }) g.DrawPath(rim, path);
             }
@@ -629,10 +687,10 @@ namespace DeathRecapPoster
         /// </summary>
         static void Plaque(Graphics g, string family, string before, string mark, string after, float cx, float top, float room)
         {
-            float px = 26;
+            float px = 29;
             Func<float, float> width = size => SmallCapsWidth(g, family, before, size, FontStyle.Regular) + SmallCapsWidth(g, family, mark, size, FontStyle.Bold) + SmallCapsWidth(g, family, after, size, FontStyle.Regular);
             while (px > 14 && width(px) > room - 60) px -= 2;
-            float text = width(px), w = text + 56, h = 44;
+            float text = width(px), w = text + 60, h = 48;
             var r = new RectangleF(cx - w / 2, top, w, h);
             using (var fill = new SolidBrush(Color.FromArgb(230, 26, 18, 15))) g.FillRectangle(fill, r);
             using (var rim = new Pen(Bronze, 2.5f)) g.DrawRectangle(rim, r.X, r.Y, r.Width, r.Height);
@@ -646,11 +704,11 @@ namespace DeathRecapPoster
             using (var hi = new SolidBrush(Highlight))
             {
                 float x = cx - text / 2;
-                DrawSmallCaps(g, family, before, px, b, x, top + 31, false);
+                DrawSmallCaps(g, family, before, px, b, x, top + 34, false);
                 x += SmallCapsWidth(g, family, before, px, FontStyle.Regular);
-                DrawSmallCaps(g, family, mark, px, hi, x, top + 31, false, FontStyle.Bold);
+                DrawSmallCaps(g, family, mark, px, hi, x, top + 34, false, FontStyle.Bold);
                 x += SmallCapsWidth(g, family, mark, px, FontStyle.Bold);
-                DrawSmallCaps(g, family, after, px, b, x, top + 31, false);
+                DrawSmallCaps(g, family, after, px, b, x, top + 34, false);
             }
         }
 

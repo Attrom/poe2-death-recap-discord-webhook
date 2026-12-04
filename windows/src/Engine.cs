@@ -1294,7 +1294,7 @@ namespace DeathRecapPoster
             }
             try
             {
-                byte[] card = Embeds.CardPng(d, null);
+                byte[] card = Embeds.CardPng(d);
                 d.MessageId = client.Send(card != null ? Embeds.DeathMessage(d) : Embeds.TextMessage(d), card);
                 d.WasOnDiscord = true;
                 d.PostPending = false;
@@ -1347,11 +1347,11 @@ namespace DeathRecapPoster
                 });
                 return;
             }
-            byte[] png, posted;
+            byte[] png, card;
             try
             {
                 png = ScreenCapture.Png(bmp);
-                posted = Embeds.CardPng(d, bmp) ?? png;  // the card on top, the Death Summary under it
+                card = Embeds.CardPng(d);  // null if it couldn't be drawn: then the death is in text
             }
             catch (Exception e)
             {
@@ -1397,7 +1397,7 @@ namespace DeathRecapPoster
             try
             {
                 d.RecapBy = client;
-                d.RecapMessageId = client.Send(Embeds.ScreenshotMessage(d), posted);
+                d.RecapMessageId = client.Send(Embeds.ScreenshotMessage(d, card != null), card, png);
                 d.WasOnDiscord = true;
                 AppLog.Write("Posted " + d.Character + "'s death with its Death Summary.");
                 OnUi(() =>
