@@ -970,7 +970,7 @@ namespace DeathRecapPoster.Tests
                 Func<int, string, string, string> enter = (level, code, name) =>
                     D + "Generating level " + level + " area \"" + code + "\" with seed " + (seed++) + "\n" + P + "[SCENE] Set Source [" + name + "]\n";
                 Func<string> town = () => enter(15, "G1_town", "Clearfell Encampment");
-                Func<string, int, string> inArea = (name, level) => "in **" + name + "** (area level " + level + ")";
+                Func<string, int, string> inArea = (name, level) => "fell in " + name;
                 File.WriteAllText(log, town());
                 var s = new Settings();
                 s.WebhookUrl = server.Url + "/api/webhooks/1/tok";
@@ -1042,9 +1042,9 @@ namespace DeathRecapPoster.Tests
                     Action<string, string, string, string> says = (what, name, where, level) =>
                     {
                         string text = server.Last.BodyText;
-                        Check(text.Contains(name + " has been slain"), what + ": names " + name);
+                        Check(text.Contains(name + " fell"), what + ": names " + name);
                         Check(text.Contains(where), what + ": says " + where);
-                        if (level != null) Check(text.Contains("\"Level " + level + "\""), what + ": says Level " + level);
+                        if (level != null) Check(text.Contains("Level " + level + "."), what + ": says Level " + level);
                         else Check(!text.Contains("Level "), what + ": no level, as none is known");
                     };
                     // The death ended without its Death Summary: posted now, as one text message, and its
@@ -1055,7 +1055,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count >= sent, 5000), what + ": posted once the death ended");
                         Pump(() => false, 250);  // a late duplicate would show up by now
                         Equal(sent, server.Count, what + ": one message");
-                        Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null, what + ": as text");
+                        Check(server.Last.Method == "POST" && server.Last.Shot == null, what + ": as text");
                         says(what, name, where, level);
                         Check(Pump(() => dd.Status == status, 2000), what + ": status " + dd.Status);
                         Check(engine.Armed != dd, what + ": not watched any more");
@@ -1070,7 +1070,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count >= sent, 5000), what + ": posted when the Death Summary is opened");
                         Pump(() => false, 250);  // a late duplicate would show up by now
                         Equal(sent, server.Count, what + ": one message");
-                        Check(server.Last.Method == "POST" && server.Last.Part("files[0]") != null, what + ": with the screenshot");
+                        Check(server.Last.Method == "POST" && server.Last.Shot != null, what + ": with the screenshot");
                         says(what, name, where, level);
                         Check(Pump(() => dd.Status == "Posted with the Death Summary", 2000), what + ": status " + dd.Status);
                         Check(engine.Armed == null && !engine.HookInstalled, what + ": not watched any more");
@@ -1385,7 +1385,7 @@ namespace DeathRecapPoster.Tests
                     Check(brand.MessageId != null, "quitting: Discord's answer is waited for");
                     sent++;
                     Equal(sent, server.Count, "quitting: Brand_New's held death is sent before quitting finishes");
-                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null, "Brand_New's first death, quitting: as text");
+                    Check(server.Last.Method == "POST" && server.Last.Shot == null, "Brand_New's first death, quitting: as text");
                     says("Brand_New's first death, quitting", "Brand_New", inArea("Ogham Farmlands", 5), "6 Huntress");
                     Check(engine.Armed == null && !engine.HookInstalled, "Brand_New's first death, quitting: not watched any more");
                     Check(Pump(() => brand.Status == "Posted", 2000), "Brand_New's first death, quitting: status " + brand.Status);
@@ -1545,7 +1545,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count == n0 + 1, 5000), "1: posted once the death ends (a loading screen)");
                         quiet();
                         Equal(n0 + 1, server.Count, "1: one message");
-                        Check(sentText(n0).Contains("Fresh_One has been slain") && sentText(n0).Contains("Level 2 Witch"), "1: Fresh_One's death, with its level from before the start");
+                        Check(sentText(n0).Contains("Fresh_One fell in") && sentText(n0).Contains("Level 2 Witch"), "1: Fresh_One's death, with its level from before the start");
                         Check(d != null && Pump(() => d.Status == "Posted", 2000), "1: status: " + status(d));
                     }
                     finally
@@ -1565,7 +1565,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count == n0 + 2, 5000), "1: its next death is posted");
                         quiet();
                         Equal(n0 + 2, server.Count, "1: once");
-                        Check(sentText(n0 + 1).Contains("Fresh_One has been slain"), "1: Fresh_One's death");
+                        Check(sentText(n0 + 1).Contains("Fresh_One fell in"), "1: Fresh_One's death");
                         notesAre(new string[0], "1: no new-character notice the second time");
                     }
                     finally
@@ -1636,7 +1636,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count == n0 + 1, 5000), "3: posted once the death ends");
                         quiet();
                         Equal(n0 + 1, server.Count, "3: one message");
-                        Check(sentText(n0).Contains("Later_Char has been slain") && sentText(n0).Contains("Level 4 Ranger"), "3: Later_Char's death");
+                        Check(sentText(n0).Contains("Later_Char fell in") && sentText(n0).Contains("Level 4 Ranger"), "3: Later_Char's death");
 
                         // 3b. Gap_Char is surely yours. So when a name never seen dies in its area and
                         // then Gap_Char does, that name is a party member, and only Gap_Char's death is posted.
@@ -1647,7 +1647,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count >= n1 + 1, 5000), "3b: a death is posted");
                         quiet();
                         List<MockDiscord.Req> sent = server.All.GetRange(n1, server.Count - n1);
-                        Check(sent.Exists(r => r.BodyText.Contains("Gap_Char has been slain")), "3b: Gap_Char's death is posted");
+                        Check(sent.Exists(r => r.BodyText.Contains("Gap_Char fell in")), "3b: Gap_Char's death is posted");
                         Equal(n1 + 1, server.Count, "3b: only Gap_Char's death is posted, not that of the party member who died in its area before it");
                         Check(!sent.Exists(r => r.BodyText.Contains("Gap_Mate")), "3b: Gap_Mate's death isn't posted");
                         Check(s.IsOther("Gap_Mate") && !s.IsMine("Gap_Mate"), "3b: Gap_Mate is another player");
@@ -1671,7 +1671,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count == n2 + 1, 5000), "3b: Gap_Char's death is posted once it ends");
                         quiet();
                         Equal(n2 + 1, server.Count, "3b: only Gap_Char's");
-                        Check(sentText(n2).Contains("Gap_Char has been slain"), "3b: Gap_Char's death");
+                        Check(sentText(n2).Contains("Gap_Char fell in"), "3b: Gap_Char's death");
                     }
                     finally
                     {
@@ -1699,7 +1699,7 @@ namespace DeathRecapPoster.Tests
                         Append(log, opening("2026/12/02 17:00:00"));
                         e.PollNow();
                         Check(Pump(() => server.Count == n0 + 1, 5000), "4: the game restart ends Hero's death: posted");
-                        Check(sentText(n0).Contains("Hero has been slain"), "4: Hero's death");
+                        Check(sentText(n0).Contains("Hero fell in"), "4: Hero's death");
                         Equal(0, e.SessionDeaths, "4: the session count starts over with the game");
                         Append(log, area(1, "G1_1") + line("Restart_Char (Sorceress) is now level 2") + line("Restart_Char has been slain."));
                         e.PollNow();
@@ -1716,7 +1716,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count == n0 + 2, 5000), "4: posted once the death ends");
                         quiet();
                         Equal(n0 + 2, server.Count, "4: one message for it");
-                        Check(sentText(n0 + 1).Contains("Restart_Char has been slain") && sentText(n0 + 1).Contains("Level 2 Sorceress"), "4: Restart_Char's death");
+                        Check(sentText(n0 + 1).Contains("Restart_Char fell in") && sentText(n0 + 1).Contains("Level 2 Sorceress"), "4: Restart_Char's death");
                         Check(d != null && Pump(() => d.Status == "Posted", 2000), "4: status: " + status(d));
                         Check(load().IsMine("Restart_Char"), "4: saved as one of your characters");
                     }
@@ -1765,7 +1765,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count == n1 + 1, 5000), "7: Hero's death is posted");
                         quiet();
                         Equal(n1 + 1, server.Count, "7: only Hero's");
-                        Check(sentText(n1).Contains("Hero has been slain"), "7: Hero's death");
+                        Check(sentText(n1).Contains("Hero fell in"), "7: Hero's death");
                     }
                     finally
                     {
@@ -1799,7 +1799,7 @@ namespace DeathRecapPoster.Tests
                         Check(Pump(() => server.Count == n0 + 1, 5000), "7b: its death is posted");
                         quiet();
                         Equal(n0 + 1, server.Count, "7b: only its death");
-                        Check(sentText(n0).Contains("Twice_Char has been slain"), "7b: Twice_Char's death");
+                        Check(sentText(n0).Contains("Twice_Char fell in"), "7b: Twice_Char's death");
                     }
                     finally
                     {
@@ -2053,7 +2053,7 @@ namespace DeathRecapPoster.Tests
                     Check(Pump(() => server.Count == n0 + 1, 5000), "a death in the game's log is posted");
                     Pump(() => false, 300);
                     Equal(n0 + 1, server.Count, "one message");
-                    Check(server.Count > n0 && server.All[n0].BodyText.Contains("Steam_Main has been slain"), "Steam_Main's death");
+                    Check(server.Count > n0 && server.All[n0].BodyText.Contains("Steam_Main fell in"), "Steam_Main's death");
 
                     // The game is closed and uninstalled: its log is gone, and no other is found.
                     game = IntPtr.Zero;
@@ -2071,7 +2071,7 @@ namespace DeathRecapPoster.Tests
                     Append(steamLog, line("Steam_Main has been slain.") + area(4, "G1_4"));
                     e.PollNow();
                     Check(Pump(() => server.Count == n0 + 1, 5000), "a death written to it is posted");
-                    Check(server.Count > n0 && server.All[n0].BodyText.Contains("Steam_Main has been slain"), "Steam_Main's death, from the log that's back");
+                    Check(server.Count > n0 && server.All[n0].BodyText.Contains("Steam_Main fell in"), "Steam_Main's death, from the log that's back");
                     File.Delete(steamLog);
                     Check(pollUntil(() => e.LogPath == null), "gone again: not followed");
                     // The game is installed again: its log is found, followed and saved.
@@ -2404,22 +2404,26 @@ namespace DeathRecapPoster.Tests
         {
             Death d = SampleDeath();
             string json = Json.Serialize(Embeds.DeathMessage(d), false);
-            Check(json.Contains("\"title\":\"\U0001F480 Hero has been slain\""), "title");
-            Check(json.Contains("\"description\":\"in **Decay** (area level 65)\""), "description");
-            Check(json.Contains("\"value\":\"Level 90 Ranger\""), "character field");
-            Check(json.Contains("\"name\":\"Deaths this session\",\"value\":\"3\""), "count field");
-            Check(json.Contains("\"color\":11674146"), "colour");
+            Check(json.Contains("\"content\":\"Hero fell in Decay\""), "the headline: " + json);
+            Check(json.Contains("\"description\":\"Hero fell in Decay. Level 90 Ranger. 3rd death this session.\""), "the card's alt text: who, where, the count");
+            Check(json.Contains("\"image\":{\"url\":\"attachment://death-summary.png\"}"), "the card is the picture");
+            Check(!json.Contains("\"title\""), "no title");
+            Check(json.Contains("\"color\":8038458"), "the class colour (Ranger) as the side bar");
             Check(json.Contains("\"allowed_mentions\":{\"parse\":[]}"), "no mentions");
-            Check(json.Contains("\"timestamp\":\"2026-12-02T16:40:18"), "timestamp");
+            Check(!json.Contains("\"footer\"") && !json.Contains("\"timestamp\"") && !json.Contains("\"fields\""), "no footer, time or fields");
+            Equal("1st 2nd 3rd 4th 11th 12th 13th 21st 22nd 111th", string.Join(" ", Array.ConvertAll(new[] { 1, 2, 3, 4, 11, 12, 13, 21, 22, 111 }, Embeds.Ordinal)), "ordinals");
+            Equal("I II IV VII IX XII XL XCIX MMXXVI 4000", string.Join(" ", Array.ConvertAll(new[] { 1, 2, 4, 7, 9, 12, 40, 99, 2026, 4000 }, DeathCard.Roman)), "the count on the tombstone, in Roman numerals");
+            d.Number = 1;
             d.Suicide = true;
             d.AreaName = null;
             d.AreaCode = "MapSpiresOfDeshar";
             d.AreaLevel = 0;
             d.CharLevel = 0;
-            json = Json.Serialize(Embeds.ForDeath(d), false);
-            Check(json.Contains("died to their own damage"), "suicide title");
-            Check(json.Contains("in **Spires Of Deshar**\""), "area from code, no level");
-            Check(!json.Contains("\"Character\""), "no character field without a level");
+            json = Json.Serialize(Embeds.DeathMessage(d), false);
+            Check(json.Contains("\"content\":\"Hero fell to their own hand in Spires Of Deshar\""), "suicide, area from code: " + json);
+            Check(!json.Contains("Level") && !json.Contains("death this session"), "no level, and a first death has no count");
+            json = Json.Serialize(Embeds.TextMessage(SampleDeath()), false);
+            Check(json.Contains("Hero fell in Decay") && json.Contains("**Level 90 Ranger**") && json.Contains("3rd death this session") && !json.Contains("attachment://"), "without a card: the same in text");
             string shot = Json.Serialize(Embeds.ScreenshotMessage(SampleDeath()), false);
             Check(shot.Contains("\"image\":{\"url\":\"attachment://death-summary.png\"}") && shot.Contains("\"allowed_mentions\""), "the Death Summary message has the image, and pings no one");
             byte[] png = Embeds.TestImage();
@@ -3748,7 +3752,7 @@ namespace DeathRecapPoster.Tests
                     Equal(2, captures, "one screenshot per click");
                     Check(Pump(() => server.Count == 1, 5000), "the Death Summary is posted");
                     Equal("POST", server.Last.Method, "as the death's message");
-                    Check(server.Last.BodyText.Contains("Hero has been slain"), "which carries the death");
+                    Check(server.Last.BodyText.Contains("Hero fell in"), "which carries the death");
                     byte[] png = server.Last.Part("files[0]");
                     Check(png != null, "with the picture");
                     if (png != null)
@@ -3756,7 +3760,8 @@ namespace DeathRecapPoster.Tests
                         using (var bmp = new Bitmap(new MemoryStream(png)))
                         {
                             RectangleF panel = WhereGameDraws(DeathScreen.PanelRef, gameRect.Width, gameRect.Height, 1);
-                            Check(Math.Abs(bmp.Width - panel.Width) <= 3 && Math.Abs(bmp.Height - panel.Height) <= 3, "the picture is the Death Summary panel: " + bmp.Width + "x" + bmp.Height);
+                            float pw = Math.Max(880, panel.Width), ph = (float)Math.Round(300 * pw / 880) + 6 + panel.Height;
+                            Check(Math.Abs(bmp.Width - pw) <= 3 && Math.Abs(bmp.Height - ph) <= 3, "the picture is the card above the Death Summary panel: " + bmp.Width + "x" + bmp.Height);
                         }
                     }
                     Check(engine.Armed == null && !engine.HookInstalled, "watching stops after the Death Summary");
@@ -3779,7 +3784,7 @@ namespace DeathRecapPoster.Tests
                     click(null);
                     Check(engine.Armed == null && !engine.HookInstalled, "neither: you resurrected, so the watching stops");
                     Check(Pump(() => server.Count == 2, 5000), "and the death is posted now");
-                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero has been slain"), "as text");
+                    Check(server.Last.Method == "POST" && server.Last.Shot == null && server.Last.BodyText.Contains("Hero fell in"), "as text");
                     Check(Pump(() => d.Status == Engine.ResurrectedStatus, 2000), "the death says so, and why there's no Death Summary: " + d.Status);
                     Pump(() => false, 200);
                     Equal(2, server.Count, "posted once");
@@ -3804,7 +3809,7 @@ namespace DeathRecapPoster.Tests
                     Equal(2, server.Count, "nothing posted meanwhile");
                     click(null);
                     Check(engine.Armed == null, "once the death screen was seen, neither means you resurrected, however soon");
-                    Check(Pump(() => server.Count == 3, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "and the death is posted as text");
+                    Check(Pump(() => server.Count == 3, 5000) && server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "and the death is posted as text");
                     engine.DeathAnimationMs = 0;
 
                     // Clicks that don't count: software-generated, outside the game, with the game in the
@@ -3871,7 +3876,7 @@ namespace DeathRecapPoster.Tests
                     blank = false;
                     Check(engine.Armed == null && !engine.HookInstalled, "two in a row: the watching stops");
                     Equal(Engine.BlankProblem, engine.LastError, "and it says how to fix it");
-                    Check(Pump(() => server.Count == 4, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "the death is posted as text");
+                    Check(Pump(() => server.Count == 4, 5000) && server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "the death is posted as text");
                     Check(Pump(() => d.Status == "Posted", 2000) && engine.LastError == Engine.BlankProblem, "the post that worked doesn't clear the screenshot problem: " + engine.LastError);
 
                     // The next death is watched as usual. The problem is said until a screenshot isn't blank.
@@ -3897,7 +3902,7 @@ namespace DeathRecapPoster.Tests
                     Pump(() => false, 800);
                     slowMs = 0;
                     Equal(5, server.Count, "and the late screenshot isn't posted");
-                    Check(server.Last.Part("files[0]") == null && d.Shots == 0 && d.Status == "Posted", "the death is a text post: " + d.Status);
+                    Check(server.Last.Shot == null && d.Shots == 0 && d.Status == "Posted", "the death is a text post: " + d.Status);
 
                     // The death's text post (when you resurrect) fails: said.
                     Append(log, P + ": Hero has been slain.\n");
@@ -3913,7 +3918,7 @@ namespace DeathRecapPoster.Tests
                     Check(engine.LastError != null && failedText.Status.StartsWith("Failed"), "and it's said: " + failedText.Status);
                     Pump(() => false, 300);
                     Equal(f0 + 1, server.Count, "one text post tried");
-                    Check(server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "the failed post was the death's text");
+                    Check(server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "the failed post was the death's text");
                     // The next death's Death Summary is opened. While it's being posted, the death can't be
                     // posted again: that message carries the death.
                     Append(log, P + ": Hero has been slain.\n");
@@ -3929,12 +3934,12 @@ namespace DeathRecapPoster.Tests
                     server.DelayMs = 0;
                     Pump(() => false, 300);
                     Equal(sent + 1, server.Count, "one message for that death");
-                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") != null && server.Last.BodyText.Contains("Hero"), "the Death Summary, with the death");
+                    Check(server.Last.Method == "POST" && server.Last.Shot != null && server.Last.BodyText.Contains("Hero"), "the Death Summary, with the death");
                     Check(!d.Failed && d.Status == "Posted with the Death Summary", "status: " + d.Status);
                     Check(engine.LastError == null, "and the post that worked clears the last problem");
                     // Post it again: the failed death is posted as text.
                     engine.Retry(failedText);
-                    Check(Pump(() => server.Count == sent + 2, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "Post it again: posted as text");
+                    Check(Pump(() => server.Count == sent + 2, 5000) && server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "Post it again: posted as text");
                     Check(Pump(() => failedText.Status == Engine.ResurrectedStatus, 2000) && !failedText.Failed, "not failed any more: " + failedText.Status);
 
                     // The death's one message, with its Death Summary, fails: said, and Post it again posts
@@ -3950,7 +3955,7 @@ namespace DeathRecapPoster.Tests
                     Pump(() => false, 300);
                     Equal(sent + 1, server.Count, "tried once");
                     engine.Retry(d);
-                    Check(Pump(() => server.Count == sent + 2, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "Post it again: posted as text");
+                    Check(Pump(() => server.Count == sent + 2, 5000) && server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "Post it again: posted as text");
                     Check(Pump(() => d.Status == "Posted", 2000) && !d.Failed && engine.LastError == null, "posted, the problem cleared: " + d.Status);
 
                     // The watched character is removed from your characters while a screenshot is being
@@ -3987,7 +3992,7 @@ namespace DeathRecapPoster.Tests
                     click(DeathScreen.SummaryTitle);
                     Check(Pump(() => server.Count == n + 1, 5000), "the Death Summary is posted");
                     Equal("POST", server.Last.Method, "as the death's message");
-                    Check(server.Last.Part("files[0]") != null && server.Last.BodyText.Contains("Hero"), "with the picture and the death");
+                    Check(server.Last.Shot != null && server.Last.BodyText.Contains("Hero"), "with the picture and the death");
                     Check(Pump(() => d.Status == "Posted with the Death Summary", 2000), "status: " + d.Status);
 
                     Append(log, P + ": Hero has been slain.\n");
@@ -3997,7 +4002,7 @@ namespace DeathRecapPoster.Tests
                     Equal(n + 1, server.Count, "still waiting on the death screen");
                     click(null);
                     Check(Pump(() => server.Count == n + 2, 5000), "resurrected without it: posted as text now");
-                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "a text post");
+                    Check(server.Last.Method == "POST" && server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "a text post");
                     Check(Pump(() => d.Status == Engine.ResurrectedStatus, 2000), "status: " + d.Status);
 
                     // Screenshots come out blank: the Death Summary can't be seen, so after two in a row the
@@ -4010,7 +4015,7 @@ namespace DeathRecapPoster.Tests
                     Check(engine.Armed == d && server.Count == n + 2, "one blank screenshot: still waiting");
                     click(null);
                     Check(Pump(() => server.Count == n + 3, 5000), "two: posted as text now");
-                    Check(server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "a text post");
+                    Check(server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "a text post");
                     Check(Pump(() => d.Status == "Posted", 2000) && engine.Armed == null, "and not watched any more: " + d.Status);
                     Equal(Engine.BlankProblem, engine.LastError, "the post that worked doesn't hide the screenshot problem");
                     // The next death, screenshots still blank and the problem already said: the same.
@@ -4056,7 +4061,7 @@ namespace DeathRecapPoster.Tests
                     s.LogPath = log2;
                     engine.ApplySettings(s);
                     Check(engine.Armed == null && !engine.HookInstalled, "another game log chosen: the watching stops");
-                    Check(Pump(() => server.Count == n + 7, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "reading the game log again: posted as text");
+                    Check(Pump(() => server.Count == n + 7, 5000) && server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "reading the game log again: posted as text");
                     Check(Pump(() => !engine.Priming && engine.LogPath == log2, 3000), "and the other log is followed");
                     Check(Pump(() => d.Status == "Posted", 2000), "status: " + d.Status);
                     log = log2;
@@ -4073,7 +4078,7 @@ namespace DeathRecapPoster.Tests
                     Append(log, P + ": Alt has been slain.\n");
                     engine.PollNow();
                     Check(Pump(() => server.Count == m + 1, 5000), "Alt's death is posted as text at once");
-                    Check(server.Last.BodyText.Contains("Alt") && server.Last.Part("files[0]") == null, "a text post of Alt's death");
+                    Check(server.Last.BodyText.Contains("Alt") && server.Last.Shot == null, "a text post of Alt's death");
                     Check(engine.Armed == hero && hero.Status == Engine.WaitingStatus, "Hero's death is still watched");
 
                     // A name not known yet dies there too (someone else, most likely), and you say it's
@@ -4106,7 +4111,7 @@ namespace DeathRecapPoster.Tests
                     m = server.Count;
                     engine.MakeMine("Alt", null);
                     Check(Pump(() => server.Count == m + 2, 5000), "said to be yours again: both posted again");
-                    Check(server.All.GetRange(m, 2).TrueForAll(r => r.BodyText.Contains("Alt") && r.Part("files[0]") == null), "as text");
+                    Check(server.All.GetRange(m, 2).TrueForAll(r => r.BodyText.Contains("Alt") && r.Shot == null), "as text");
 
                     // Taken back and said to be yours again while its Death Summary is being posted: that
                     // message carries the death, so it isn't posted again as text.
@@ -4129,7 +4134,7 @@ namespace DeathRecapPoster.Tests
                     server.DelayMs = 0;
                     Pump(() => false, 500);
                     Equal(m + 1, server.Count, "one message for that death");
-                    Check(server.Last.Part("files[0]") != null && alt.Status == "Posted with the Death Summary", "the Death Summary: " + alt.Status);
+                    Check(server.Last.Shot != null && alt.Status == "Posted with the Death Summary", "the Death Summary: " + alt.Status);
                     Equal(deleted, server.DeletedCount, "nothing deleted");
 
                     // A death not on Discord yet (watched for its Death Summary) taken back as another
@@ -4151,7 +4156,7 @@ namespace DeathRecapPoster.Tests
                     Check(spare.Status == "Other player, not posted" && server.Count == m && server.DeletedCount == deleted, "nothing posted or removed: " + spare.Status);
                     engine.MakeMine("Spare", null);
                     Check(!spare.Retracted && engine.Armed == null, "said to be yours again: not watched again");
-                    Check(Pump(() => server.Count == m + 1, 5000) && server.Last.BodyText.Contains("Spare") && server.Last.Part("files[0]") == null, "posted as text right away");
+                    Check(Pump(() => server.Count == m + 1, 5000) && server.Last.BodyText.Contains("Spare") && server.Last.Shot == null, "posted as text right away");
                     Check(Pump(() => spare.Status == "Posted", 2000), "status: " + spare.Status);
                     Pump(() => false, 300);
                     Equal(m + 1, server.Count, "once");
@@ -4183,7 +4188,7 @@ namespace DeathRecapPoster.Tests
                     Check(!lender.Failed && failNote == null && (engine.LastError == null || !engine.LastError.Contains("HTTP 500")), "not a failed post: no red row, no balloon, no last problem");
                     Equal(deleted, server.DeletedCount, "nothing to remove");
                     engine.MakeMine("Lender", null);
-                    Check(Pump(() => server.Count == m + 2, 5000) && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Lender"), "said to be yours again: posted as text");
+                    Check(Pump(() => server.Count == m + 2, 5000) && server.Last.Shot == null && server.Last.BodyText.Contains("Lender"), "said to be yours again: posted as text");
                     Check(Pump(() => lender.Status == "Posted", 2000), "status: " + lender.Status);
 
                     // The same with its text post: you resurrected without opening the Death Summary, and
@@ -4204,7 +4209,7 @@ namespace DeathRecapPoster.Tests
                     server.DelayMs = 500;
                     server.FailNext = 500;
                     click(null);
-                    Check(Pump(() => server.Count == m + 1, 3000) && borrower.PostPending && server.Last.Part("files[0]") == null, "you resurrected: its text is being sent");
+                    Check(Pump(() => server.Count == m + 1, 3000) && borrower.PostPending && server.Last.Shot == null, "you resurrected: its text is being sent");
                     engine.MakeOther("Borrower");
                     Check(Pump(() => !borrower.PostPending, 5000) && Pump(() => borrower.Status == "Other player, not posted", 3000), "the send failed meanwhile: another player's, not posted: " + borrower.Status);
                     server.DelayMs = 0;
@@ -4236,7 +4241,7 @@ namespace DeathRecapPoster.Tests
                     engine.ApplySettings(s);
                     engine.Retry(d);
                     Check(Pump(() => server.Count == n + 1 && d.Status == "Posted", 5000) && !d.Failed, "Post it again once there's a webhook: posted: " + d.Status);
-                    Check(server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "as text");
+                    Check(server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "as text");
 
                     // No webhook, and paused while the death is watched: it says it isn't posted because of
                     // the pause, as it does with a webhook.
@@ -4290,7 +4295,7 @@ namespace DeathRecapPoster.Tests
                     server.DelayMs = 0;
                     Equal(n + 1, server.Count, "quit meanwhile: the death is sent before quitting finishes");
                     Check(w.MessageId != null, "and Discord's answer is waited for");
-                    Check(server.Last.Part("files[0]") == null && server.Last.BodyText.Contains("Hero"), "as text");
+                    Check(server.Last.Shot == null && server.Last.BodyText.Contains("Hero"), "as text");
                     Pump(() => false, 800);
                     slowMs = 0;
                     Equal(n + 1, server.Count, "and the late screenshot isn't posted");
@@ -4348,7 +4353,7 @@ namespace DeathRecapPoster.Tests
                     Check(Pump(() => !engine.Priming && engine.LogPath != null, 3000), "priming finished");
                     Equal("Watching for deaths", engine.Headline, "headline");
                     // A text post (no picture) of a character's death, as the last message.
-                    Func<string, bool> textPost = name => server.Last != null && server.Last.Method == "POST" && server.Last.Part("files[0]") == null && server.Last.BodyText.Contains(name);
+                    Func<string, bool> textPost = name => server.Last != null && server.Last.Method == "POST" && server.Last.Shot == null && server.Last.BodyText.Contains(name);
 
                     // A death of yours isn't posted at the death: it waits to see how the death ends.
                     Append(log, D + "Generating level 65 area \"MapDecay\" with seed 2\n" + P + "[SCENE] Set Source [Decay]\n" + P + ": Hero has been slain.\n");
@@ -4378,7 +4383,7 @@ namespace DeathRecapPoster.Tests
                     MockDiscord.Req r = server.Last;
                     Equal("POST", r.Method, "one new message, not an edit");
                     Equal("/api/webhooks/1/tok?wait=true", r.Target, "to the webhook");
-                    Check(r.BodyText.Contains("in **Decay** (area level 65)"), "the message carries the death's text");
+                    Check(r.BodyText.Contains("fell in Decay"), "the message carries the death's text");
                     Check(r.BodyText.Contains("attachment://death-summary.png"), "embed shows the image");
                     byte[] png = r.Part("files[0]");
                     Check(png != null && png.Length > 0, "png part present");
@@ -4387,7 +4392,7 @@ namespace DeathRecapPoster.Tests
                         using (var bmp = new Bitmap(new MemoryStream(png)))
                         {
                             RectangleF panel = WhereGameDraws(DeathScreen.PanelRef, gameRect.Width, gameRect.Height, 1);
-                            Check(Math.Abs(bmp.Width - panel.Width) <= 3, "the image is the Death Summary panel: " + bmp.Width);
+                            Check(Math.Abs(bmp.Width - Math.Max(880, panel.Width)) <= 3, "the image is the card above the Death Summary panel: " + bmp.Width);
                         }
                     }
                     Equal(1, captured.Count, "one capture");
@@ -4462,7 +4467,7 @@ namespace DeathRecapPoster.Tests
                     server.FailNext = 500;
                     engine.OnClick(bx, by, false);
                     Check(Pump(() => d.Failed, 5000), "the message with the Death Summary failed");
-                    Check(server.Count == 4 && server.Last.Method == "POST" && server.Last.Part("files[0]") != null, "it was one new message, with the picture");
+                    Check(server.Count == 4 && server.Last.Method == "POST" && server.Last.Shot != null, "it was one new message, with the picture");
                     Check(d.Status.StartsWith("Failed: HTTP 500") && engine.LastError != null, "said on the death and as the last problem: " + d.Status);
                     Check(engine.Armed == null && !engine.HookInstalled, "the watching stopped with the screenshot");
                     Pump(() => false, 300);
@@ -4637,7 +4642,7 @@ namespace DeathRecapPoster.Tests
                     Check(Pump(() => server.Count == before + 8, 5000), "both posted: Alt5's first death when leaving the area, Newpal's when Alt5's took over");
                     var both = server.All;
                     Check(both.Count >= before + 8 && both[before + 6].BodyText.Contains("Alt5") && both[before + 7].BodyText.Contains("Newpal")
-                        && both[before + 6].Part("files[0]") == null && both[before + 7].Part("files[0]") == null, "as text, in that order");
+                        && both[before + 6].Shot == null && both[before + 7].Shot == null, "as text, in that order");
                     Check(Pump(() => alt5First.Status == "Posted", 2000), "Alt5's first death's status: " + alt5First.Status);
                     Death newpal = engine.Deaths.Find(x => x.Character == "Newpal");
                     Check(newpal != null && Pump(() => newpal.Status == "Posted", 2000), "Newpal's status: " + (newpal != null ? newpal.Status : "not listed"));
@@ -4683,7 +4688,7 @@ namespace DeathRecapPoster.Tests
                     int beforeClaim = server.Count;
                     engine.MakeMine("Alt5", null);
                     Check(Pump(() => server.Count == beforeClaim + 2, 5000), "both of Alt5's deaths are posted: the one deleted again, and the one never posted");
-                    Check(server.All.GetRange(beforeClaim, 2).TrueForAll(x => x.BodyText.Contains("Alt5") && x.Part("files[0]") == null), "as text, right away");
+                    Check(server.All.GetRange(beforeClaim, 2).TrueForAll(x => x.BodyText.Contains("Alt5") && x.Shot == null), "as text, right away");
                     List<Death> alt5Deaths = engine.Deaths.FindAll(x => x.Character == "Alt5");
                     Check(alt5Deaths.Count == 2 && alt5Deaths.TrueForAll(x => x.Owner == DeathOwner.Mine && !x.Retracted), "and listed as yours");
                     Check(Pump(() => alt5Deaths.TrueForAll(x => x.Status == "Posted" && x.MessageId != null), 2000), "both say posted");
@@ -4707,7 +4712,7 @@ namespace DeathRecapPoster.Tests
                     Equal(b4, server.Count, "Snapguy not posted at the death");
                     engine.OnClick(bx, by, false);
                     Check(Pump(() => server.Count == b4 + 1, 5000), "the Death Summary is posted");
-                    Check(server.Last.Method == "POST" && server.Last.Part("files[0]") != null && server.Last.BodyText.Contains("Snapguy"), "as one message, with the death");
+                    Check(server.Last.Method == "POST" && server.Last.Shot != null && server.Last.BodyText.Contains("Snapguy"), "as one message, with the death");
                     Death snap = engine.Deaths.Find(x => x.Character == "Snapguy");
                     Check(Pump(() => snap.RecapMessageId != null && snap.Status == "Posted with the Death Summary", 3000) && snap.MessageId == null, "the message is remembered: " + snap.Status);
                     string snapMessage = snap.RecapMessageId;
@@ -5234,6 +5239,18 @@ namespace DeathRecapPoster.Tests
             public string BodyText
             {
                 get { return Encoding.UTF8.GetString(Body); }
+            }
+
+            /// <summary>The posted picture if it has the Death Summary under the card, else null (no picture, or the card alone).</summary>
+            public byte[] Shot
+            {
+                get
+                {
+                    byte[] png = Part("files[0]");
+                    if (png == null || png.Length < 24) return null;
+                    int height = (png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23];
+                    return height > 300 ? png : null;
+                }
             }
 
             public byte[] Part(string name)

@@ -298,28 +298,64 @@ namespace DeathRecapPoster
             return Obj("parse", new List<object>());
         }
 
-        public static Dictionary<string, object> ForDeath(Death d)
+        /// <summary>The one line of text above the card: what a phone notification shows.</summary>
+        public static string Headline(Death d)
         {
-            string desc = "in **" + GameState.Where(d) + "**" + (d.AreaLevel > 0 ? " (area level " + d.AreaLevel + ")" : "");
-            string title = Skull + " " + d.Character + (d.Suicide ? " died to their own damage" : " has been slain");
-            var fields = new List<object>();
-            if (d.CharLevel > 0)
-            {
-                fields.Add(Obj("name", "Character", "value", ("Level " + d.CharLevel + " " + (d.CharClass ?? "")).Trim(), "inline", true));
-            }
-            fields.Add(Obj("name", "Deaths this session", "value", (d.Number > 0 ? d.Number : 1).ToString(CultureInfo.InvariantCulture), "inline", true));
-            return Obj(
-                "title", title,
-                "description", desc,
-                "color", DeathColor,
-                "fields", fields,
-                "timestamp", d.When.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture),
-                "footer", Obj("text", AppInfo.Name));
+            return d.Character + (d.Suicide ? " fell to their own hand in " : " fell in ") + GameState.Where(d);
         }
 
+        /// <summary>
+        /// The death's embed: the card (DeathCard, with the Death Summary under it if any) as its
+        /// picture, and the class's colour as its side bar. Discord shows the time.
+        /// </summary>
+        public static Dictionary<string, object> ForDeath(Death d)
+        {
+            return WithImage(Obj("color", ClassArt.ColorOf(d.CharClass).ToArgb() & 0xFFFFFF));
+        }
+
+        /// <summary>
+        /// Without a card (it couldn't be drawn): the same in text, who died, their level and
+        /// class, and where; the count from the second death of the session.
+        /// </summary>
+        public static Dictionary<string, object> TextMessage(Death d)
+        {
+            string who = d.CharLevel > 0 ? ("Level " + d.CharLevel + " " + (d.CharClass ?? "")).Trim() : "";
+            string desc = who.Length > 0 ? "**" + who + "**" : "";
+            if (d.Number > 1) desc += (desc.Length > 0 ? "\n" : "") + Ordinal(d.Number) + " death this session";
+            var embed = Obj("color", ClassArt.ColorOf(d.CharClass).ToArgb() & 0xFFFFFF);
+            if (desc.Length > 0) embed["description"] = desc;
+            return Obj("content", Skull + " " + Headline(d), "embeds", One(embed), "allowed_mentions", NoMentions());
+        }
+
+        /// <summary>1st, 2nd, 3rd, 4th ... 11th, 12th, 13th ... 21st.</summary>
+        public static string Ordinal(int n)
+        {
+            string s = n.ToString(CultureInfo.InvariantCulture);
+            int teen = n % 100;
+            if (teen >= 11 && teen <= 13) return s + "th";
+            switch (n % 10)
+            {
+                case 1: return s + "st";
+                case 2: return s + "nd";
+                case 3: return s + "rd";
+                default: return s + "th";
+            }
+        }
+
+        /// <summary>The death's message: its headline, and its card (sent with it as the picture).</summary>
         public static Dictionary<string, object> DeathMessage(Death d)
         {
-            return Obj("embeds", One(ForDeath(d)), "allowed_mentions", NoMentions());
+            var card = Obj("id", 0, "filename", DiscordClient.ImageName, "description", CardText(d));
+            return Obj("content", Headline(d), "embeds", One(ForDeath(d)), "attachments", One(card), "allowed_mentions", NoMentions());
+        }
+
+        /// <summary>The card's alt text: what it shows, for screen readers.</summary>
+        public static string CardText(Death d)
+        {
+            string text = Headline(d) + ".";
+            if (d.CharLevel > 0) text += (" Level " + d.CharLevel.ToString(CultureInfo.InvariantCulture) + " " + (d.CharClass ?? "")).TrimEnd() + ".";
+            if (d.Number > 1) text += " " + Ordinal(d.Number) + " death this session.";
+            return text;
         }
 
         static Dictionary<string, object> WithImage(Dictionary<string, object> embed)
@@ -328,10 +364,24 @@ namespace DeathRecapPoster
             return embed;
         }
 
-        /// <summary>The death's message with its Death Summary screenshot.</summary>
+        /// <summary>The death's message with its Death Summary screenshot (under the card, in one picture).</summary>
         public static Dictionary<string, object> ScreenshotMessage(Death d)
         {
-            return Obj("embeds", One(WithImage(ForDeath(d))), "allowed_mentions", NoMentions());
+            return DeathMessage(d);
+        }
+
+        /// <summary>The card as a PNG, or null if it couldn't be drawn (then the post is text).</summary>
+        public static byte[] CardPng(Death d, Bitmap summary)
+        {
+            try
+            {
+                using (Bitmap card = DeathCard.Render(d, summary)) return ScreenCapture.Png(card);
+            }
+            catch (Exception e)
+            {
+                AppLog.Write("Couldn't draw the death's card: " + e.Message);
+                return null;
+            }
         }
 
         public static byte[] TestImage()
@@ -356,8 +406,7 @@ namespace DeathRecapPoster
             var embed = Obj(
                 "title", Check + " " + AppInfo.Name + " is connected",
                 "description", "Deaths will be posted here.",
-                "color", TestColor,
-                "footer", Obj("text", AppInfo.Name));
+                "color", TestColor);
             try
             {
                 string id = client.Send(Obj("embeds", One(embed), "allowed_mentions", NoMentions()), null);
